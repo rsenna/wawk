@@ -2,17 +2,24 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::builtins::{Bitwise, FloatFunc, Variable};
+use crate::builtins::{Bitwise, DecOp, DfOp, FloatFunc, TextOp, Variable};
 use crate::common::{FileSpec, NumTy};
 use crate::compile::{self, Ty};
-use crate::interp::{index, index_mut, Storage};
-use crate::runtime::{self, Float, Int, Str, UniqueStr};
+use crate::interp::{Storage, index, index_mut};
+use crate::runtime::{
+    self, Float, Int, Str, UniqueStr,
+    compare::{CmpOp, StrKind},
+};
 
-use regex::bytes::Regex;
 pub(crate) use crate::interp::Interp;
+use crate::runtime::awk_regex::AwkRegex;
 
 #[derive(Copy, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Label(pub usize);
+
+/// The locations (see `parsing::site_of`) of the instructions of a function: each applies from the
+/// given instruction up to the next one in the list.
+pub(crate) type Sites = Vec<(usize, u32)>;
 
 impl std::fmt::Debug for Label {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -26,7 +33,7 @@ impl From<usize> for Label {
     }
 }
 
-pub struct Reg<T>(pub u32, pub PhantomData<*const T>);
+pub struct Reg<T>(pub u32, pub PhantomData<fn() -> T>);
 
 impl<T> std::fmt::Debug for Reg<T> {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -58,8 +65,6 @@ impl<T> PartialEq for Reg<T> {
     }
 }
 impl<T> Eq for Reg<T> {}
-// PhantomData gets in the way here.
-unsafe impl<T> Send for Reg<T> {}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Instr<'a> {
@@ -71,9 +76,16 @@ pub(crate) enum Instr<'a> {
     // Conversions
     IntToStr(Reg<Str<'a>>, Reg<Int>),
     FloatToStr(Reg<Str<'a>>, Reg<Float>),
+    // Like FloatToStr, but formats with OFMT instead of CONVFMT (for print).
+    FloatToStrOfmt(Reg<Str<'a>>, Reg<Float>),
+    // Like FloatToStr, but in the shortest round-trip form, ignoring CONVFMT (for `dec_*`
+    // arguments, which must not lose precision).
+    FloatToStrExact(Reg<Str<'a>>, Reg<Float>),
     StrToInt(Reg<Int>, Reg<Str<'a>>),
     HexStrToInt(Reg<Int>, Reg<Str<'a>>),
     FloatToInt(Reg<Int>, Reg<Float>),
+    // Two's complement pattern of a number, for the bitwise builtins (see math_util::float_to_bits).
+    FloatToBits(Reg<Int>, Reg<Float>),
     IntToFloat(Reg<Float>, Reg<Int>),
     StrToFloat(Reg<Float>, Reg<Str<'a>>),
 
@@ -96,7 +108,9 @@ pub(crate) enum Instr<'a> {
     ModFloat(Reg<Float>, Reg<Float>, Reg<Float>),
     ModInt(Reg<Int>, Reg<Int>, Reg<Int>),
     Not(Reg<Int>, Reg<Int>),
-    NotStr(Reg<Int>, Reg<Str<'a>>),
+    // `!s`: whether the string is false, i.e. empty or, if it may be a strnum (the flag), a
+    // number equal to zero.
+    NotStr(Reg<Int>, Reg<Str<'a>>, bool),
     NegInt(Reg<Int>, Reg<Int>),
     NegFloat(Reg<Float>, Reg<Float>),
     Float1(FloatFunc, Reg<Float>, Reg<Float>),
@@ -112,11 +126,13 @@ pub(crate) enum Instr<'a> {
 
     // String processing
     Concat(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    // A chain of three or more concatenations, built in one go (see `Str::concat_n`).
+    ConcatN(Reg<Str<'a>>, Vec<Reg<Str<'a>>>),
     StartsWithConst(Reg<Int>, Reg<Str<'a>>, Arc<[u8]>),
     IsMatch(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
-    IsMatchConst(Reg<Int>, Reg<Str<'a>>, Arc<Regex>),
+    IsMatchConst(Reg<Int>, Reg<Str<'a>>, Arc<AwkRegex>),
     Match(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
-    MatchConst(Reg<Int>, Reg<Str<'a>>, Arc<Regex>),
+    MatchConst(Reg<Int>, Reg<Str<'a>>, Arc<AwkRegex>),
     // index(s, t) returns index of substring t in s, 0 if it does not appear.
     SubstrIndex(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     SubstrLastIndex(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
@@ -141,6 +157,26 @@ pub(crate) enum Instr<'a> {
         /*how*/ Reg<Str<'a>>,
         /*in*/ Reg<Str<'a>>,
     ),
+    // Sub, GSub and GenSubDynamic with a constant-folded pattern.
+    SubConst(
+        Reg<Int>,
+        /*pat*/ Arc<AwkRegex>,
+        /*for*/ Reg<Str<'a>>,
+        /*in*/ Reg<Str<'a>>,
+    ),
+    GSubConst(
+        Reg<Int>,
+        /*pat*/ Arc<AwkRegex>,
+        /*for*/ Reg<Str<'a>>,
+        /*in*/ Reg<Str<'a>>,
+    ),
+    GenSubConst(
+        Reg<Str<'a>>,
+        /*pat*/ Arc<AwkRegex>,
+        /*for*/ Reg<Str<'a>>,
+        /*how*/ Reg<Str<'a>>,
+        /*in*/ Reg<Str<'a>>,
+    ),
     EscapeCSV(Reg<Str<'a>>, Reg<Str<'a>>),
     EscapeTSV(Reg<Str<'a>>, Reg<Str<'a>>),
     Substr(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>, Reg<Int>),
@@ -152,6 +188,25 @@ pub(crate) enum Instr<'a> {
     LTFloat(Reg<Int>, Reg<Float>, Reg<Float>),
     LTInt(Reg<Int>, Reg<Int>, Reg<Int>),
     LTStr(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
+    // Comparisons with string operands, following awk's "strnum" rules (see runtime::compare).
+    // The kinds start out as Strnum for strings and are refined by the strnum analysis.
+    CmpStr {
+        op: CmpOp,
+        dst: Reg<Int>,
+        l: Reg<Str<'a>>,
+        r: Reg<Str<'a>>,
+        l_kind: StrKind,
+        r_kind: StrKind,
+    },
+    CmpStrNum {
+        op: CmpOp,
+        dst: Reg<Int>,
+        s: Reg<Str<'a>>,
+        n: Reg<Float>,
+        s_kind: StrKind,
+        // Whether `s` is the right operand.
+        str_on_right: bool,
+    },
     GTFloat(Reg<Int>, Reg<Float>, Reg<Float>),
     GTInt(Reg<Int>, Reg<Int>, Reg<Int>),
     GTStr(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
@@ -178,6 +233,8 @@ pub(crate) enum Instr<'a> {
         Reg<Int>,     /* start col */
         Reg<Int>,     /* end col */
     ),
+    RecordCSV(Reg<Str<'a>>),
+    RecordTSV(Reg<Str<'a>>),
     JoinColumns(
         Reg<Str<'a>>, /* dst */
         Reg<Int>,     /* start col */
@@ -209,30 +266,116 @@ pub(crate) enum Instr<'a> {
     Pwd(Reg<Str<'a>>),
     UserHome(Reg<Str<'a>>),
     GetEnv(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    Strftime(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>),
+    // strftime(format, timestamp, flags, timezone), see `date_time::awk_strftime`.
+    Strftime(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>, Reg<Int>, Reg<Str<'a>>),
     Encode(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     Decode(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     Digest(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     Hmac(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    Jwt(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<runtime::StrMap<'a, Str<'a>>>),
-    Dejwt( Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Jwt(
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+    ),
+    Dejwt(
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
     Encrypt(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     Decrypt(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    Mktime(Reg<Int>, Reg<Str<'a>>, Reg<Int>),
+    Mktime(Reg<Int>, Reg<Str<'a>>, Reg<Int>, Reg<Int>),
     Duration(Reg<Int>, Reg<Str<'a>>),
+    Strptime(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    UuidExtractTimestamp(Reg<Int>, Reg<Str<'a>>, Reg<Int>),
+    DateAdd(Reg<Int>, Reg<Int>, Reg<Int>, Reg<Str<'a>>),
+    DateAddStr(Reg<Int>, Reg<Str<'a>>, Reg<Int>, Reg<Str<'a>>),
+    DateDiff(Reg<Int>, Reg<Str<'a>>, Reg<Int>, Reg<Int>),
+    DateDiffStr(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    DateTrunc(Reg<Int>, Reg<Str<'a>>, Reg<Int>),
+    DateTruncStr(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
+    ToIso8601(Reg<Str<'a>>, Reg<Int>),
+    ToIso8601Str(Reg<Str<'a>>, Reg<Str<'a>>),
     MkBool(Reg<Int>, Reg<Str<'a>>),
     MkPassword(Reg<Str<'a>>, Reg<Int>),
     Systime(Reg<Int>),
+    SystimeMs(Reg<Int>),
+    // dst = op(a, b, c), see runtime::text_funcs.
+    Text(
+        TextOp,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
+    Ord(Reg<Int>, Reg<Str<'a>>),
+    // bar(x, min, max, width)
+    Bar(Reg<Str<'a>>, Reg<Float>, Reg<Float>, Reg<Float>, Reg<Float>),
     Fend(Reg<Str<'a>>, Reg<Str<'a>>),
+    // dst = op(a, b, c, d), see runtime::decimal.
+    Decimal(
+        DecOp,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
+    DecCmp(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     MapStrIntEval(Reg<Float>, Reg<Str<'a>>, Reg<runtime::StrMap<'a, Int>>),
     MapStrFloatEval(Reg<Float>, Reg<Str<'a>>, Reg<runtime::StrMap<'a, Float>>),
     MapStrStrEval(Reg<Float>, Reg<Str<'a>>, Reg<runtime::StrMap<'a, Str<'a>>>),
     Eval(Reg<Float>, Reg<Str<'a>>),
-    Min(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    Max(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    Seq(Reg<runtime::IntMap<Float>>, Reg<Float>, Reg<Float>, Reg<Float>),
+    // min(a, b, ...) and max(a, b, ...): the smallest/largest of 2 or more items.
+    Min(Reg<Str<'a>>, Vec<Reg<Str<'a>>>),
+    Max(Reg<Str<'a>>, Vec<Reg<Str<'a>>>),
+    // dst = op(args...), a DataFrame function (see runtime::df) with a string or integer result.
+    DfStr(DfOp, Reg<Str<'a>>, Vec<Reg<Str<'a>>>),
+    DfInt(DfOp, Reg<Int>, Vec<Reg<Str<'a>>>),
+    // n = df_columns(d, arr)
+    DfColumns(Reg<Int>, Reg<Str<'a>>, Reg<runtime::IntMap<Str<'a>>>),
+    // n = df_col(d, col, arr)
+    DfCol(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
+    // n = df_row(d, i, arr)
+    DfRow(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+    ),
+    // n = df_to_map(d, key, val, arr)
+    DfToMap(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+    ),
+    // d = df_from_array(arr, names)
+    DfFromArray(
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+    ),
+    Seq(
+        Reg<runtime::IntMap<Float>>,
+        Reg<Float>,
+        Reg<Float>,
+        Reg<Float>,
+    ),
     Url(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
-    Pairs(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Pairs(
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
     Record(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
     Message(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
     SemVer(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
@@ -247,10 +390,26 @@ pub(crate) enum Instr<'a> {
     Rgb2Hex(Reg<Str<'a>>, Reg<Int>, Reg<Int>, Reg<Int>),
     Variant(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
     Func(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>),
-    Uniq(Reg<runtime::IntMap<Str<'a>>>, Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>),
+    Uniq(
+        Reg<runtime::IntMap<Str<'a>>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+        Reg<Str<'a>>,
+    ),
+    UniqInt(
+        Reg<runtime::IntMap<Int>>,
+        Reg<runtime::IntMap<Int>>,
+        Reg<Str<'a>>,
+    ),
+    UniqFloat(
+        Reg<runtime::IntMap<Float>>,
+        Reg<runtime::IntMap<Float>>,
+        Reg<Str<'a>>,
+    ),
     TypeOfArray(Reg<Str<'a>>),
     TypeOfNumber(Reg<Str<'a>>),
-    TypeOfString(Reg<Str<'a>>),
+    // typeof() of a string: "strnum" if it may be a strnum (see strnum_analysis) and looks
+    // numeric, "string" otherwise.
+    TypeOfString(Reg<Str<'a>>, Reg<Str<'a>>, bool),
     TypeOfUnassigned(Reg<Str<'a>>),
     IsArrayTrue(Reg<Int>),
     IsArrayFalse(Reg<Int>),
@@ -261,10 +420,25 @@ pub(crate) enum Instr<'a> {
     IsNumFalse(Reg<Int>),
     IsStrNum(Reg<Int>, Reg<Str<'a>>),
     IsFormat(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
-    HttpGet(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>, Reg<runtime::StrMap<'a, Str<'a>>>),
-    HttpPost(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<runtime::StrMap<'a, Str<'a>>>),
-    SendMail(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    SmtpSend(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    IsNull(Reg<Int>, Reg<Str<'a>>),
+    HttpGet(
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+    ),
+    HttpPost(
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+    ),
+    SendMail(
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
     S3Get(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     S3Put(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     KvGet(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
@@ -278,20 +452,53 @@ pub(crate) enum Instr<'a> {
     LogInfo(Reg<Str<'a>>),
     LogWarn(Reg<Str<'a>>),
     LogError(Reg<Str<'a>>),
-    SqliteQuery(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    SqliteExecute(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
-    LibsqlQuery(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    LibsqlExecute(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
-    MysqlQuery(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    MysqlExecute(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
-    PgQuery(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
-    PgExecute(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
+    SqliteQuery(
+        Reg<runtime::IntMap<Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
+    SqliteExecute(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
+    MysqlQuery(
+        Reg<runtime::IntMap<Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
+    MysqlExecute(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
+    PgQuery(
+        Reg<runtime::IntMap<Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
+    PgExecute(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+    ),
     Publish(Reg<Str<'a>>, Reg<Str<'a>>),
     BloomFilterInsert(Reg<Str<'a>>, Reg<Str<'a>>),
     BloomFilterContains(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     BloomFilterContainsWithInsert(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     Fake(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Jev(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Float>),
+    JevProb(Reg<Float>, Reg<Str<'a>>, Reg<Str<'a>>),
+    JevChoice(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    JevScore(Reg<Float>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     FromJson(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
+    JsonFlatten(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
     MapIntIntToJson(Reg<Str<'a>>, Reg<runtime::IntMap<Int>>),
     MapIntFloatToJson(Reg<Str<'a>>, Reg<runtime::IntMap<Float>>),
     MapIntStrToJson(Reg<Str<'a>>, Reg<runtime::IntMap<Str<'a>>>),
@@ -304,6 +511,10 @@ pub(crate) enum Instr<'a> {
     NullToJson(Reg<Str<'a>>),
     JsonValue(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     JsonQuery(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    JsonHas(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
+    JsonGet(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    JsonSet(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    JsonDel(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     HtmlValue(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     HtmlQuery(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
     XmlValue(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
@@ -318,9 +529,6 @@ pub(crate) enum Instr<'a> {
     DumpInt(Reg<Int>),
     DumpFloat(Reg<Float>),
     DumpNull(),
-    MapIntIntAsort(Reg<Int>, Reg<runtime::IntMap<Int>>, Reg<runtime::IntMap<Int>>),
-    MapIntFloatAsort(Reg<Int>, Reg<runtime::IntMap<Float>>, Reg<runtime::IntMap<Float>>),
-    MapIntStrAsort(Reg<Int>, Reg<runtime::IntMap<Str<'a>>>, Reg<runtime::IntMap<Str<'a>>>),
     MapIntIntJoin(Reg<Str<'a>>, Reg<runtime::IntMap<Int>>, Reg<Str<'a>>),
     MapIntFloatJoin(Reg<Str<'a>>, Reg<runtime::IntMap<Float>>, Reg<Str<'a>>),
     MapIntStrJoin(Reg<Str<'a>>, Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>),
@@ -330,7 +538,6 @@ pub(crate) enum Instr<'a> {
     MapIntFloatMin(Reg<Float>, Reg<runtime::IntMap<Float>>),
     MapIntIntSum(Reg<Int>, Reg<runtime::IntMap<Int>>),
     MapIntFloatSum(Reg<Float>, Reg<runtime::IntMap<Float>>),
-    MapIntIntMean(Reg<Int>, Reg<runtime::IntMap<Int>>),
     MapIntFloatMean(Reg<Float>, Reg<runtime::IntMap<Float>>),
     FromCsv(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>),
     MapIntIntToCsv(Reg<Str<'a>>, Reg<runtime::IntMap<Int>>),
@@ -338,28 +545,46 @@ pub(crate) enum Instr<'a> {
     MapIntStrToCsv(Reg<Str<'a>>, Reg<runtime::IntMap<Str<'a>>>),
     Trim(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     Escape(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Color(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     Truncate(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>, Reg<Str<'a>>),
-    Parse(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Parse(
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
     RegexParse(Reg<runtime::IntMap<Str<'a>>>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Grok(
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+    ),
     Strtonum(Reg<Float>, Reg<Str<'a>>),
-    FormatBytes(Reg<Str<'a>>, Reg<Int>),
+    // gawk's strtonum(); the flag is whether the argument may be a strnum (see
+    // `math_util::awk_strtonum`).
+    AwkStrtonum(Reg<Float>, Reg<Str<'a>>, bool),
+    FormatBytes(Reg<Str<'a>>, Reg<Float>),
     ToBytes(Reg<Int>, Reg<Str<'a>>),
     StartsWith(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     EndsWith(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     TextContains(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
+    EqIgnoreCase(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
     Capitalize(Reg<Str<'a>>, Reg<Str<'a>>),
     UnCapitalize(Reg<Str<'a>>, Reg<Str<'a>>),
     CamelCase(Reg<Str<'a>>, Reg<Str<'a>>),
     KebabCase(Reg<Str<'a>>, Reg<Str<'a>>),
     SnakeCase(Reg<Str<'a>>, Reg<Str<'a>>),
     TitleCase(Reg<Str<'a>>, Reg<Str<'a>>),
+    PascalCase(Reg<Str<'a>>, Reg<Str<'a>>),
     Figlet(Reg<Str<'a>>, Reg<Str<'a>>),
     PadLeft(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>, Reg<Str<'a>>),
     PadRight(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>, Reg<Str<'a>>),
     PadBoth(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>, Reg<Str<'a>>),
     StrCmp(Reg<Int>, Reg<Str<'a>>, Reg<Str<'a>>),
+    Similar(Reg<Float>, Reg<Str<'a>>, Reg<Str<'a>>),
     Mask(Reg<Str<'a>>, Reg<Str<'a>>),
     Repeat(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>),
+    Wrap(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Int>),
     DefaultIfEmpty(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     AppendIfMissing(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
     PrependIfMissing(Reg<Str<'a>>, Reg<Str<'a>>, Reg<Str<'a>>),
@@ -387,24 +612,74 @@ pub(crate) enum Instr<'a> {
         Reg<runtime::StrMap<'a, Str<'a>>>,
         Reg<Str<'a>>,
     ),
+    // SplitInt and SplitStr with a constant-folded regex (never one of the separators that
+    // split() treats specially, see `RegexCache::split_internal`).
+    SplitIntConst(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<runtime::IntMap<Str<'a>>>,
+        Arc<AwkRegex>,
+    ),
+    SplitStrConst(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Arc<AwkRegex>,
+    ),
+    // split(s, arr, pat, seps), or patsplit(s, arr, re, seps) when `patsplit` is set: `arr` and
+    // `seps` are maps from ints or strings to strings.
+    SplitSeps {
+        res: Reg<Int>,
+        to_split: Reg<Str<'a>>,
+        arr_ty: Ty,
+        arr: NumTy,
+        pat: Reg<Str<'a>>,
+        seps_ty: Ty,
+        seps: NumTy,
+        patsplit: bool,
+        // The constant-folded regex for `pat`, if any. `pat` still holds the pattern text.
+        re: Option<Arc<AwkRegex>>,
+    },
+    // match(s, re, arr, SUBSEP)
+    MatchArrStr(
+        Reg<Int>,
+        Reg<Str<'a>>,
+        Reg<Str<'a>>,
+        Reg<runtime::StrMap<'a, Str<'a>>>,
+        Reg<Str<'a>>,
+    ),
+    // `strnum[i]` is set when the string argument `args[i]` may be a strnum (see
+    // strnum_analysis), so that e.g. `%c` formats it as a number when it looks like one.
     Sprintf {
         dst: Reg<Str<'a>>,
         fmt: Reg<Str<'a>>,
         args: Vec<(NumTy, Ty)>,
+        strnum: Vec<bool>,
     },
     Printf {
         output: Option<(Reg<Str<'a>>, FileSpec)>,
         fmt: Reg<Str<'a>>,
         args: Vec<(NumTy, Ty)>,
+        strnum: Vec<bool>,
     },
     PrintAll {
         output: Option<(Reg<Str<'a>>, FileSpec)>,
         args: Vec<Reg<Str<'a>>>,
     },
-    Close(Reg<Str<'a>>),
+    // close(file): stores the exit status of a command, 0 for a file, -1 if it was not open.
+    Close(Reg<Int>, Reg<Str<'a>>),
+    // fflush(name): 0 on success, -1 if `name` is not open for output; "" flushes all output.
+    Fflush(Reg<Int>, Reg<Str<'a>>),
     RunCmd(Reg<Int>, Reg<Str<'a>>),
     RunCmd2(Reg<runtime::StrMap<'a, Str<'a>>>, Reg<Str<'a>>),
     Exit(Reg<Int>),
+    // See `builtins::Function::SetExit`: (code, keep the earlier code).
+    SetExit(Reg<Int>, Reg<Int>),
+    Exiting(Reg<Int>),
+    TryScope(
+        /* 1 if `E` succeeded (on leaving) */ Reg<Int>,
+        /* 1: enter, 0: leave */ Reg<Int>,
+    ),
 
     // Map operations
     Lookup {
@@ -427,6 +702,53 @@ pub(crate) enum Instr<'a> {
     Clear {
         map_ty: Ty,
         map: NumTy,
+    },
+    // asort(src, dst, how): the two maps have the same value type, but their key types may differ.
+    // The flag is whether the string values of `src` may be strnums (see strnum_analysis): if not,
+    // they sort as strings even when they look numeric. An empty `how` is the default order.
+    Asort {
+        res: Reg<Int>,
+        src_ty: Ty,
+        src: NumTy,
+        dst_ty: Ty,
+        dst: NumTy,
+        strnum: bool,
+        how: Reg<Str<'a>>,
+    },
+    // asorti(src, dst, how): `dst` maps ints or strings to strings, `src` is any map.
+    Asorti {
+        res: Reg<Int>,
+        src_ty: Ty,
+        src: NumTy,
+        dst_ty: Ty,
+        dst: NumTy,
+        how: Reg<Str<'a>>,
+    },
+    // _median/_quantile/_var/_stddev/_mode(map): see runtime::array_stats::array_stat.
+    ArrayStat {
+        res: Reg<Float>,
+        map_ty: Ty,
+        map: NumTy,
+        kind: Reg<Int>,
+        q: Reg<Float>,
+    },
+    ArrayCountDistinct {
+        res: Reg<Int>,
+        map_ty: Ty,
+        map: NumTy,
+    },
+    // _argmax(map) (dir 1) and _argmin(map) (dir -1): see runtime::array_stats::arg_ext.
+    ArrayArg {
+        res: Reg<Str<'a>>,
+        map_ty: Ty,
+        map: NumTy,
+        dir: Reg<Int>,
+    },
+    ArrayTop {
+        res: Reg<runtime::IntMap<Str<'a>>>,
+        map_ty: Ty,
+        map: NumTy,
+        k: Reg<Int>,
     },
     Len {
         map_ty: Ty,
@@ -603,7 +925,7 @@ impl<'a> Instr<'a> {
                 sr.accum(&mut f);
                 ir.accum(&mut f)
             }
-            FloatToStr(sr, fr) => {
+            FloatToStr(sr, fr) | FloatToStrOfmt(sr, fr) | FloatToStrExact(sr, fr) => {
                 sr.accum(&mut f);
                 fr.accum(&mut f);
             }
@@ -621,8 +943,8 @@ impl<'a> Instr<'a> {
             Tsid(sr) => {
                 sr.accum(&mut f);
             }
-            Whoami(sr) | Version(sr) | Os(sr) | OsFamily(sr)
-            | Arch(sr) | Pwd(sr)| UserHome(sr)  => {
+            Whoami(sr) | Version(sr) | Os(sr) | OsFamily(sr) | Arch(sr) | Pwd(sr)
+            | UserHome(sr) => {
                 sr.accum(&mut f);
             }
             GetEnv(sr, name, default_value) => {
@@ -633,8 +955,25 @@ impl<'a> Instr<'a> {
             LocalIp(sr) => {
                 sr.accum(&mut f);
             }
-            Systime(sr) => {
+            Systime(sr) | SystimeMs(sr) => {
                 sr.accum(&mut f);
+            }
+            Text(_, dst, a, b, c) => {
+                dst.accum(&mut f);
+                a.accum(&mut f);
+                b.accum(&mut f);
+                c.accum(&mut f);
+            }
+            Ord(dst, s) => {
+                dst.accum(&mut f);
+                s.accum(&mut f);
+            }
+            Bar(dst, x, min, max, width) => {
+                dst.accum(&mut f);
+                x.accum(&mut f);
+                min.accum(&mut f);
+                max.accum(&mut f);
+                width.accum(&mut f);
             }
             Encode(res, format, text) => {
                 res.accum(&mut f);
@@ -649,6 +988,11 @@ impl<'a> Instr<'a> {
             Escape(res, format, text) => {
                 res.accum(&mut f);
                 format.accum(&mut f);
+                text.accum(&mut f);
+            }
+            Color(res, spec, text) => {
+                res.accum(&mut f);
+                spec.accum(&mut f);
                 text.accum(&mut f);
             }
             Digest(res, algorithm, text) => {
@@ -685,19 +1029,75 @@ impl<'a> Instr<'a> {
                 encrypted_text.accum(&mut f);
                 key.accum(&mut f);
             }
-            Strftime(res, format, timestamp) => {
+            Strftime(res, format, timestamp, flags, tz) => {
                 res.accum(&mut f);
                 format.accum(&mut f);
                 timestamp.accum(&mut f);
+                flags.accum(&mut f);
+                tz.accum(&mut f);
             }
-            Mktime(res, date_time_text,timezone) => {
+            Mktime(res, date_time_text, utc, timezone) => {
                 res.accum(&mut f);
                 date_time_text.accum(&mut f);
+                utc.accum(&mut f);
                 timezone.accum(&mut f);
             }
             Duration(res, expr) => {
                 res.accum(&mut f);
                 expr.accum(&mut f);
+            }
+            Strptime(res, text, format, timezone) => {
+                res.accum(&mut f);
+                text.accum(&mut f);
+                format.accum(&mut f);
+                timezone.accum(&mut f);
+            }
+            UuidExtractTimestamp(res, id, epoch_ms) => {
+                res.accum(&mut f);
+                id.accum(&mut f);
+                epoch_ms.accum(&mut f);
+            }
+            DateAdd(res, timestamp, n, unit) => {
+                res.accum(&mut f);
+                timestamp.accum(&mut f);
+                n.accum(&mut f);
+                unit.accum(&mut f);
+            }
+            DateAddStr(res, date_time_text, n, unit) => {
+                res.accum(&mut f);
+                date_time_text.accum(&mut f);
+                n.accum(&mut f);
+                unit.accum(&mut f);
+            }
+            DateDiff(res, unit, start, end) => {
+                res.accum(&mut f);
+                unit.accum(&mut f);
+                start.accum(&mut f);
+                end.accum(&mut f);
+            }
+            DateDiffStr(res, unit, start, end) => {
+                res.accum(&mut f);
+                unit.accum(&mut f);
+                start.accum(&mut f);
+                end.accum(&mut f);
+            }
+            DateTrunc(res, unit, timestamp) => {
+                res.accum(&mut f);
+                unit.accum(&mut f);
+                timestamp.accum(&mut f);
+            }
+            DateTruncStr(res, unit, date_time_text) => {
+                res.accum(&mut f);
+                unit.accum(&mut f);
+                date_time_text.accum(&mut f);
+            }
+            ToIso8601(res, timestamp) => {
+                res.accum(&mut f);
+                timestamp.accum(&mut f);
+            }
+            ToIso8601Str(res, date_time_text) => {
+                res.accum(&mut f);
+                date_time_text.accum(&mut f);
             }
             MkBool(res, text) => {
                 res.accum(&mut f);
@@ -710,6 +1110,18 @@ impl<'a> Instr<'a> {
             Fend(dst, src) => {
                 dst.accum(&mut f);
                 src.accum(&mut f);
+            }
+            Decimal(_, dst, a, b, c, d) => {
+                dst.accum(&mut f);
+                a.accum(&mut f);
+                b.accum(&mut f);
+                c.accum(&mut f);
+                d.accum(&mut f);
+            }
+            DecCmp(dst, a, b) => {
+                dst.accum(&mut f);
+                a.accum(&mut f);
+                b.accum(&mut f);
             }
             MapStrIntEval(dst, formula, context) => {
                 dst.accum(&mut f);
@@ -798,36 +1210,30 @@ impl<'a> Instr<'a> {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            HttpGet(dst, url,headers) => {
+            HttpGet(dst, url, headers) => {
                 dst.accum(&mut f);
                 url.accum(&mut f);
                 headers.accum(&mut f);
             }
-            HttpPost(dst, url,body, headers) => {
+            HttpPost(dst, url, body, headers) => {
                 dst.accum(&mut f);
                 url.accum(&mut f);
                 headers.accum(&mut f);
                 body.accum(&mut f);
             }
-            SendMail(from, to,subject, body) => {
+            SendMail(from, to, subject, body, url) => {
                 from.accum(&mut f);
                 to.accum(&mut f);
                 subject.accum(&mut f);
                 body.accum(&mut f);
-            }
-            SmtpSend(url, from, to,subject, body) => {
                 url.accum(&mut f);
-                from.accum(&mut f);
-                to.accum(&mut f);
-                subject.accum(&mut f);
-                body.accum(&mut f);
             }
-            S3Get(dst, bucket,object_name) => {
+            S3Get(dst, bucket, object_name) => {
                 dst.accum(&mut f);
                 bucket.accum(&mut f);
                 object_name.accum(&mut f);
             }
-            S3Put(dst, bucket,object_name, body) => {
+            S3Put(dst, bucket, object_name, body) => {
                 dst.accum(&mut f);
                 bucket.accum(&mut f);
                 object_name.accum(&mut f);
@@ -838,7 +1244,7 @@ impl<'a> Instr<'a> {
                 namespace.accum(&mut f);
                 key.accum(&mut f);
             }
-            KvPut(namespace, key,value) => {
+            KvPut(namespace, key, value) => {
                 namespace.accum(&mut f);
                 key.accum(&mut f);
                 value.accum(&mut f);
@@ -847,14 +1253,14 @@ impl<'a> Instr<'a> {
                 namespace.accum(&mut f);
                 key.accum(&mut f);
             }
-            KvClear( namespace) => {
+            KvClear(namespace) => {
                 namespace.accum(&mut f);
             }
             ReadAll(dst, path) => {
                 dst.accum(&mut f);
                 path.accum(&mut f);
             }
-            WriteAll( path, content) => {
+            WriteAll(path, content) => {
                 path.accum(&mut f);
                 content.accum(&mut f);
             }
@@ -862,57 +1268,53 @@ impl<'a> Instr<'a> {
                 dst.accum(&mut f);
                 path.accum(&mut f);
             }
-            LogDebug( message) => {
+            LogDebug(message) => {
                 message.accum(&mut f);
             }
-            LogInfo( message) => {
+            LogInfo(message) => {
                 message.accum(&mut f);
             }
-            LogWarn( message) => {
+            LogWarn(message) => {
                 message.accum(&mut f);
             }
-            LogError( message) => {
+            LogError(message) => {
                 message.accum(&mut f);
             }
-            SqliteQuery(dst, db_path, sql) => {
+            SqliteQuery(dst, db_path, sql, params) => {
                 dst.accum(&mut f);
                 db_path.accum(&mut f);
                 sql.accum(&mut f);
+                params.accum(&mut f);
             }
-            SqliteExecute(dst, db_path, sql) => {
+            SqliteExecute(dst, db_path, sql, params) => {
                 dst.accum(&mut f);
                 db_path.accum(&mut f);
                 sql.accum(&mut f);
+                params.accum(&mut f);
             }
-            LibsqlQuery(dst, db_path, sql) => {
-                dst.accum(&mut f);
-                db_path.accum(&mut f);
-                sql.accum(&mut f);
-            }
-            LibsqlExecute(dst, db_path, sql) => {
-                dst.accum(&mut f);
-                db_path.accum(&mut f);
-                sql.accum(&mut f);
-            }
-            MysqlQuery(dst, db_url, sql) => {
+            MysqlQuery(dst, db_url, sql, params) => {
                 dst.accum(&mut f);
                 db_url.accum(&mut f);
                 sql.accum(&mut f);
+                params.accum(&mut f);
             }
-            MysqlExecute(dst, db_url, sql) => {
+            MysqlExecute(dst, db_url, sql, params) => {
                 dst.accum(&mut f);
                 db_url.accum(&mut f);
                 sql.accum(&mut f);
+                params.accum(&mut f);
             }
-            PgQuery(dst, db_url, sql) => {
+            PgQuery(dst, db_url, sql, params) => {
                 dst.accum(&mut f);
                 db_url.accum(&mut f);
                 sql.accum(&mut f);
+                params.accum(&mut f);
             }
-            PgExecute(dst, db_url, sql) => {
+            PgExecute(dst, db_url, sql, params) => {
                 dst.accum(&mut f);
                 db_url.accum(&mut f);
                 sql.accum(&mut f);
+                params.accum(&mut f);
             }
             Publish(namespace, body) => {
                 namespace.accum(&mut f);
@@ -932,12 +1334,35 @@ impl<'a> Instr<'a> {
                 item.accum(&mut f);
                 group.accum(&mut f);
             }
+            Jev(dst, record, instructions, threshold) => {
+                dst.accum(&mut f);
+                record.accum(&mut f);
+                instructions.accum(&mut f);
+                threshold.accum(&mut f);
+            }
+            JevProb(dst, record, instructions) => {
+                dst.accum(&mut f);
+                record.accum(&mut f);
+                instructions.accum(&mut f);
+            }
+            JevChoice(dst, record, instructions, options) => {
+                dst.accum(&mut f);
+                record.accum(&mut f);
+                instructions.accum(&mut f);
+                options.accum(&mut f);
+            }
+            JevScore(dst, record, instructions, levels) => {
+                dst.accum(&mut f);
+                record.accum(&mut f);
+                instructions.accum(&mut f);
+                levels.accum(&mut f);
+            }
             Fake(dst, data, locale) => {
                 dst.accum(&mut f);
                 data.accum(&mut f);
                 locale.accum(&mut f);
             }
-            FromJson(dst, src) => {
+            FromJson(dst, src) | JsonFlatten(dst, src) => {
                 dst.accum(&mut f);
                 src.accum(&mut f);
             }
@@ -985,6 +1410,22 @@ impl<'a> Instr<'a> {
                 json_text.accum(&mut f);
                 json_path.accum(&mut f);
             }
+            JsonHas(dst, json_text, key) => {
+                dst.accum(&mut f);
+                json_text.accum(&mut f);
+                key.accum(&mut f);
+            }
+            JsonGet(dst, json_text, key) | JsonDel(dst, json_text, key) => {
+                dst.accum(&mut f);
+                json_text.accum(&mut f);
+                key.accum(&mut f);
+            }
+            JsonSet(dst, json_text, key, value) => {
+                dst.accum(&mut f);
+                json_text.accum(&mut f);
+                key.accum(&mut f);
+                value.accum(&mut f);
+            }
             JsonQuery(dst, json_text, json_path) => {
                 dst.accum(&mut f);
                 json_text.accum(&mut f);
@@ -1010,7 +1451,7 @@ impl<'a> Instr<'a> {
                 xml_text.accum(&mut f);
                 xpath.accum(&mut f);
             }
-            DumpMapIntInt( arr) => {
+            DumpMapIntInt(arr) => {
                 arr.accum(&mut f);
             }
             DumpMapIntFloat(arr) => {
@@ -1037,34 +1478,18 @@ impl<'a> Instr<'a> {
             DumpFloat(num) => {
                 num.accum(&mut f);
             }
-            DumpNull() => {
-            }
-            MapIntIntAsort( dst, arr, target) => {
+            DumpNull() => {}
+            MapIntIntJoin(dst, arr, target) => {
                 dst.accum(&mut f);
                 arr.accum(&mut f);
                 target.accum(&mut f);
             }
-            MapIntFloatAsort(dst, arr,target) => {
-                dst.accum(&mut f);
-                arr.accum(&mut f);
-                target.accum(&mut f);
-            }
-            MapIntStrAsort(dst, arr,target) => {
-                dst.accum(&mut f);
-                arr.accum(&mut f);
-                target.accum(&mut f);
-            }
-            MapIntIntJoin( dst, arr, target) => {
-                dst.accum(&mut f);
-                arr.accum(&mut f);
-                target.accum(&mut f);
-            }
-            MapIntFloatJoin(dst, arr,sep) => {
+            MapIntFloatJoin(dst, arr, sep) => {
                 dst.accum(&mut f);
                 arr.accum(&mut f);
                 sep.accum(&mut f);
             }
-            MapIntStrJoin(dst, arr,sep) => {
+            MapIntStrJoin(dst, arr, sep) => {
                 dst.accum(&mut f);
                 arr.accum(&mut f);
                 sep.accum(&mut f);
@@ -1093,10 +1518,6 @@ impl<'a> Instr<'a> {
                 dst.accum(&mut f);
                 arr.accum(&mut f);
             }
-            MapIntIntMean(dst, arr) => {
-                dst.accum(&mut f);
-                arr.accum(&mut f);
-            }
             MapIntFloatMean(dst, arr) => {
                 dst.accum(&mut f);
                 arr.accum(&mut f);
@@ -1117,19 +1538,48 @@ impl<'a> Instr<'a> {
                 dst.accum(&mut f);
                 arr.accum(&mut f);
             }
-            Max(dst, first, second,third) => {
+            Max(dst, args) | Min(dst, args) | DfStr(_, dst, args) => {
                 dst.accum(&mut f);
-                first.accum(&mut f);
-                second.accum(&mut f);
-                third.accum(&mut f);
+                for a in args {
+                    a.accum(&mut f);
+                }
             }
-            Min(dst, first, second,third) => {
+            DfInt(_, dst, args) => {
                 dst.accum(&mut f);
-                first.accum(&mut f);
-                second.accum(&mut f);
-                third.accum(&mut f);
+                for a in args {
+                    a.accum(&mut f);
+                }
             }
-            Seq(dst, start, step,end) => {
+            DfColumns(dst, d, arr) => {
+                dst.accum(&mut f);
+                d.accum(&mut f);
+                arr.accum(&mut f);
+            }
+            DfCol(dst, d, col, arr) => {
+                dst.accum(&mut f);
+                d.accum(&mut f);
+                col.accum(&mut f);
+                arr.accum(&mut f);
+            }
+            DfRow(dst, d, i, arr) => {
+                dst.accum(&mut f);
+                d.accum(&mut f);
+                i.accum(&mut f);
+                arr.accum(&mut f);
+            }
+            DfToMap(dst, d, key, val, arr) => {
+                dst.accum(&mut f);
+                d.accum(&mut f);
+                key.accum(&mut f);
+                val.accum(&mut f);
+                arr.accum(&mut f);
+            }
+            DfFromArray(dst, arr, names) => {
+                dst.accum(&mut f);
+                arr.accum(&mut f);
+                names.accum(&mut f);
+            }
+            Seq(dst, start, step, end) => {
                 dst.accum(&mut f);
                 start.accum(&mut f);
                 step.accum(&mut f);
@@ -1140,192 +1590,229 @@ impl<'a> Instr<'a> {
                 src.accum(&mut f);
                 param.accum(&mut f);
             }
-            Trim(dst, src, pat ) => {
+            UniqInt(dst, src, param) => {
+                dst.accum(&mut f);
+                src.accum(&mut f);
+                param.accum(&mut f);
+            }
+            UniqFloat(dst, src, param) => {
+                dst.accum(&mut f);
+                src.accum(&mut f);
+                param.accum(&mut f);
+            }
+            Trim(dst, src, pat) => {
                 dst.accum(&mut f);
                 src.accum(&mut f);
                 pat.accum(&mut f);
             }
-            Truncate(dst, src, len, place_holder ) => {
+            Truncate(dst, src, len, place_holder) => {
                 dst.accum(&mut f);
                 src.accum(&mut f);
                 len.accum(&mut f);
                 place_holder.accum(&mut f);
             }
-            Parse(dst, text, template ) => {
+            Parse(dst, text, template) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 template.accum(&mut f);
             }
-            RegexParse(dst, text, template ) => {
+            RegexParse(dst, text, template) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 template.accum(&mut f);
             }
-            Strtonum(dst, text ) => {
+            Grok(dst, text, pattern, defs) => {
+                dst.accum(&mut f);
+                text.accum(&mut f);
+                pattern.accum(&mut f);
+                defs.accum(&mut f);
+            }
+            Strtonum(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            FormatBytes(dst, size ) => {
+            AwkStrtonum(dst, text, _) => {
+                dst.accum(&mut f);
+                text.accum(&mut f);
+            }
+            FormatBytes(dst, size) => {
                 dst.accum(&mut f);
                 size.accum(&mut f);
             }
-            ToBytes(dst, text ) => {
+            ToBytes(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            StartsWith(dst, text, prefix ) => {
+            StartsWith(dst, text, prefix) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 prefix.accum(&mut f);
             }
-            EndsWith(dst, text, suffix ) => {
+            EndsWith(dst, text, suffix) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 suffix.accum(&mut f);
             }
-            TextContains(dst, text, child ) => {
+            TextContains(dst, text, child) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 child.accum(&mut f);
             }
-            Capitalize(dst, text ) => {
+            EqIgnoreCase(dst, left, right) => {
+                dst.accum(&mut f);
+                left.accum(&mut f);
+                right.accum(&mut f);
+            }
+            Capitalize(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            UnCapitalize(dst, text ) => {
+            UnCapitalize(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            CamelCase(dst, text ) => {
+            CamelCase(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            KebabCase(dst, text ) => {
+            KebabCase(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            SnakeCase(dst, text ) => {
+            SnakeCase(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            TitleCase(dst, text ) => {
+            TitleCase(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            Figlet(dst, text ) => {
+            PascalCase(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            PadLeft(dst, text, len, pad ) => {
+            Figlet(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
-                len.accum(&mut f);
-                pad.accum(&mut f);
             }
-            PadRight(dst, text, len, pad ) => {
-                dst.accum(&mut f);
-                text.accum(&mut f);
-                len.accum(&mut f);
-                pad.accum(&mut f);
-            }
-            PadBoth(dst, text, len, pad ) => {
+            PadLeft(dst, text, len, pad) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 len.accum(&mut f);
                 pad.accum(&mut f);
             }
-            StrCmp(dst, text1, text2 ) => {
+            PadRight(dst, text, len, pad) => {
+                dst.accum(&mut f);
+                text.accum(&mut f);
+                len.accum(&mut f);
+                pad.accum(&mut f);
+            }
+            PadBoth(dst, text, len, pad) => {
+                dst.accum(&mut f);
+                text.accum(&mut f);
+                len.accum(&mut f);
+                pad.accum(&mut f);
+            }
+            StrCmp(dst, text1, text2) => {
                 dst.accum(&mut f);
                 text1.accum(&mut f);
                 text2.accum(&mut f);
             }
-            Mask(dst, text ) => {
+            Similar(dst, text1, text2) => {
+                dst.accum(&mut f);
+                text1.accum(&mut f);
+                text2.accum(&mut f);
+            }
+            Mask(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            Repeat(dst, text, n ) => {
+            Repeat(dst, text, n) | Wrap(dst, text, n) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 n.accum(&mut f);
             }
-            DefaultIfEmpty(dst, text, default_value ) => {
+            DefaultIfEmpty(dst, text, default_value) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 default_value.accum(&mut f);
             }
-            AppendIfMissing(dst, text, suffix ) => {
+            AppendIfMissing(dst, text, suffix) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 suffix.accum(&mut f);
             }
-            PrependIfMissing(dst, text, prefix ) => {
+            PrependIfMissing(dst, text, prefix) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 prefix.accum(&mut f);
             }
-            RemoveIfEnd(dst, text, suffix ) => {
+            RemoveIfEnd(dst, text, suffix) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 suffix.accum(&mut f);
             }
-            RemoveIfBegin(dst, text, prefix ) => {
+            RemoveIfBegin(dst, text, prefix) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
                 prefix.accum(&mut f);
             }
-            Quote(dst, text ) => {
+            Quote(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            DoubleQuote(dst, text ) => {
+            DoubleQuote(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            Words(dst, text ) => {
+            Words(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            Lines(dst, text ) => {
+            Lines(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            TypeOfArray(_dst) => {
+            TypeOfArray(_dst) => {}
+            TypeOfNumber(_dst) => {}
+            TypeOfString(dst, src, _) => {
+                dst.accum(&mut f);
+                src.accum(&mut f);
             }
-            TypeOfNumber(_dst) => {
-            }
-            TypeOfString(_dst) => {
-            }
-            TypeOfUnassigned(_dst) => {
-            }
-            IsArrayTrue(dst ) => {
+            TypeOfUnassigned(_dst) => {}
+            IsArrayTrue(dst) => {
                 dst.accum(&mut f);
             }
-            IsArrayFalse(dst ) => {
+            IsArrayFalse(dst) => {
                 dst.accum(&mut f);
             }
-            IsIntTrue(dst ) => {
+            IsIntTrue(dst) => {
                 dst.accum(&mut f);
             }
-            IsIntFalse(dst ) => {
+            IsIntFalse(dst) => {
                 dst.accum(&mut f);
             }
-            IsStrInt(dst , text) => {
-                dst.accum(&mut f);
-                text.accum(&mut f);
-            }
-            IsNumTrue(dst ) => {
-                dst.accum(&mut f);
-            }
-            IsNumFalse(dst ) => {
-                dst.accum(&mut f);
-            }
-            IsStrNum(dst , text) => {
+            IsStrInt(dst, text) => {
                 dst.accum(&mut f);
                 text.accum(&mut f);
             }
-            IsFormat(dst , format, text) => {
+            IsNumTrue(dst) => {
+                dst.accum(&mut f);
+            }
+            IsNumFalse(dst) => {
+                dst.accum(&mut f);
+            }
+            IsStrNum(dst, text) => {
+                dst.accum(&mut f);
+                text.accum(&mut f);
+            }
+            IsFormat(dst, format, text) => {
                 dst.accum(&mut f);
                 format.accum(&mut f);
+                text.accum(&mut f);
+            }
+            IsNull(dst, text) => {
+                dst.accum(&mut f);
                 text.accum(&mut f);
             }
             StrToInt(ir, sr) | HexStrToInt(ir, sr) => {
@@ -1336,7 +1823,7 @@ impl<'a> Instr<'a> {
                 fr.accum(&mut f);
                 sr.accum(&mut f);
             }
-            FloatToInt(ir, fr) => {
+            FloatToInt(ir, fr) | FloatToBits(ir, fr) => {
                 ir.accum(&mut f);
                 fr.accum(&mut f);
             }
@@ -1393,7 +1880,7 @@ impl<'a> Instr<'a> {
                 res.accum(&mut f);
                 ir.accum(&mut f)
             }
-            NotStr(res, sr) => {
+            NotStr(res, sr, _) => {
                 res.accum(&mut f);
                 sr.accum(&mut f)
             }
@@ -1437,6 +1924,12 @@ impl<'a> Instr<'a> {
                 res.accum(&mut f);
                 l.accum(&mut f);
                 r.accum(&mut f);
+            }
+            ConcatN(res, args) => {
+                res.accum(&mut f);
+                for a in args {
+                    a.accum(&mut f);
+                }
             }
             Match(res, l, r) => {
                 res.accum(&mut f);
@@ -1488,6 +1981,17 @@ impl<'a> Instr<'a> {
                 how.accum(&mut f);
                 in_s.accum(&mut f);
             }
+            GSubConst(res, _, s, in_s) | SubConst(res, _, s, in_s) => {
+                res.accum(&mut f);
+                s.accum(&mut f);
+                in_s.accum(&mut f);
+            }
+            GenSubConst(res, _, s, how, in_s) => {
+                res.accum(&mut f);
+                s.accum(&mut f);
+                how.accum(&mut f);
+                in_s.accum(&mut f);
+            }
             EscapeCSV(res, s) | EscapeTSV(res, s) => {
                 res.accum(&mut f);
                 s.accum(&mut f);
@@ -1516,6 +2020,16 @@ impl<'a> Instr<'a> {
                 res.accum(&mut f);
                 l.accum(&mut f);
                 r.accum(&mut f);
+            }
+            CmpStr { dst, l, r, .. } => {
+                dst.accum(&mut f);
+                l.accum(&mut f);
+                r.accum(&mut f)
+            }
+            CmpStrNum { dst, s, n, .. } => {
+                dst.accum(&mut f);
+                s.accum(&mut f);
+                n.accum(&mut f)
             }
             LTStr(res, l, r) => {
                 res.accum(&mut f);
@@ -1595,6 +2109,7 @@ impl<'a> Instr<'a> {
                 start.accum(&mut f);
                 end.accum(&mut f);
             }
+            RecordCSV(dst) | RecordTSV(dst) => dst.accum(&mut f),
             JoinColumns(dst, start, end, sep) => {
                 dst.accum(&mut f);
                 start.accum(&mut f);
@@ -1617,14 +2132,49 @@ impl<'a> Instr<'a> {
                 arr.accum(&mut f);
                 pat.accum(&mut f);
             }
-            Sprintf { dst, fmt, args } => {
+            SplitIntConst(flds, to_split, arr, _) => {
+                flds.accum(&mut f);
+                to_split.accum(&mut f);
+                arr.accum(&mut f);
+            }
+            SplitStrConst(flds, to_split, arr, _) => {
+                flds.accum(&mut f);
+                to_split.accum(&mut f);
+                arr.accum(&mut f);
+            }
+            SplitSeps {
+                res,
+                to_split,
+                arr_ty,
+                arr,
+                pat,
+                seps_ty,
+                seps,
+                ..
+            } => {
+                res.accum(&mut f);
+                to_split.accum(&mut f);
+                f(*arr, *arr_ty);
+                pat.accum(&mut f);
+                f(*seps, *seps_ty);
+            }
+            MatchArrStr(res, s, pat, arr, subsep) => {
+                res.accum(&mut f);
+                s.accum(&mut f);
+                pat.accum(&mut f);
+                arr.accum(&mut f);
+                subsep.accum(&mut f);
+            }
+            Sprintf { dst, fmt, args, .. } => {
                 dst.accum(&mut f);
                 fmt.accum(&mut f);
                 for (reg, ty) in args.iter().cloned() {
                     f(reg, ty);
                 }
             }
-            Printf { output, fmt, args } => {
+            Printf {
+                output, fmt, args, ..
+            } => {
                 if let Some((path_reg, _)) = output {
                     path_reg.accum(&mut f);
                 }
@@ -1641,7 +2191,10 @@ impl<'a> Instr<'a> {
                     reg.accum(&mut f)
                 }
             }
-            Close(file) => file.accum(&mut f),
+            Close(dst, file) | Fflush(dst, file) => {
+                dst.accum(&mut f);
+                file.accum(&mut f)
+            }
             RunCmd(dst, cmd) => {
                 dst.accum(&mut f);
                 cmd.accum(&mut f);
@@ -1651,6 +2204,15 @@ impl<'a> Instr<'a> {
                 cmd.accum(&mut f);
             }
             Exit(code) => code.accum(&mut f),
+            SetExit(code, keep) => {
+                code.accum(&mut f);
+                keep.accum(&mut f);
+            }
+            Exiting(dst) => dst.accum(&mut f),
+            TryScope(dst, begin) => {
+                dst.accum(&mut f);
+                begin.accum(&mut f);
+            }
             Lookup {
                 map_ty,
                 dst,
@@ -1679,6 +2241,69 @@ impl<'a> Instr<'a> {
                 f(*map, *map_ty);
             }
             Clear { map_ty, map } => f(*map, *map_ty),
+            Asort {
+                res,
+                src_ty,
+                src,
+                dst_ty,
+                dst,
+                how,
+                ..
+            } => {
+                res.accum(&mut f);
+                f(*src, *src_ty);
+                f(*dst, *dst_ty);
+                how.accum(&mut f);
+            }
+            Asorti {
+                res,
+                src_ty,
+                src,
+                dst_ty,
+                dst,
+                how,
+            } => {
+                res.accum(&mut f);
+                f(*src, *src_ty);
+                f(*dst, *dst_ty);
+                how.accum(&mut f);
+            }
+            ArrayStat {
+                res,
+                map_ty,
+                map,
+                kind,
+                q,
+            } => {
+                res.accum(&mut f);
+                f(*map, *map_ty);
+                kind.accum(&mut f);
+                q.accum(&mut f);
+            }
+            ArrayCountDistinct { res, map_ty, map } => {
+                res.accum(&mut f);
+                f(*map, *map_ty);
+            }
+            ArrayArg {
+                res,
+                map_ty,
+                map,
+                dir,
+            } => {
+                res.accum(&mut f);
+                f(*map, *map_ty);
+                dir.accum(&mut f);
+            }
+            ArrayTop {
+                res,
+                map_ty,
+                map,
+                k,
+            } => {
+                res.accum(&mut f);
+                f(*map, *map_ty);
+                k.accum(&mut f);
+            }
             Len { map_ty, map, dst } => {
                 f(*dst, Ty::Int);
                 f(*map, *map_ty);

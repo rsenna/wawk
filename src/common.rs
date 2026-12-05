@@ -1,11 +1,12 @@
 //! This file contains common type definitions and utilities used in other parts of the project.
+use crate::lexer::Loc;
 use hashbrown::HashSet;
 use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
     Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
 pub(crate) type NumTy = u32;
@@ -18,9 +19,10 @@ pub enum ExecutionStrategy {
     /// Execute the script in a single thread. This is the default.
     Serial,
     /// Attempt to parallelize the script, breaking the input into chunks of records with different
-    /// worker threads processing different chunks.
-    // TODO: support multiple readers producing chunks from multiple files, if possible.
-    ShardPerRecord,
+    /// worker threads processing different chunks. Carries the number of workers (`-j`), which
+    /// also bounds how many chunks the reader thread reads ahead. With regular files (except
+    /// quoted CSV), the workers read their own ranges of the files (see `splitter::pread`).
+    ShardPerRecord(usize),
     /// Attempt to parallelize the script, where multiple worker threads each process a file at a
     /// time.
     ShardPerFile,
@@ -30,14 +32,15 @@ impl ExecutionStrategy {
     pub fn num_workers(&self) -> usize {
         use ExecutionStrategy::*;
         match self {
-            ShardPerFile | ShardPerRecord => num_cpus::get(),
+            ShardPerRecord(n) => (*n).max(1),
+            ShardPerFile => num_cpus::get(),
             Serial => 1,
         }
     }
     pub fn stage(&self) -> Stage<()> {
         use ExecutionStrategy::*;
         match self {
-            ShardPerRecord | ShardPerFile => Stage::Par {
+            ShardPerRecord(_) | ShardPerFile => Stage::Par {
                 begin: None,
                 main_loop: None,
                 end: None,
@@ -65,7 +68,7 @@ impl<T: Default> Default for Stage<T> {
 
 impl<T> Stage<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        use smallvec::{smallvec, SmallVec};
+        use smallvec::{SmallVec, smallvec};
         let res: SmallVec<[&T; 3]> = match self {
             Stage::Main(t) => smallvec![t],
             Stage::Par {
@@ -157,6 +160,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 pub(crate) struct IntoIter<L, R>(pub Either<L, R>);
 
 impl<L, R, T> IntoIterator for IntoIter<L, R>
@@ -174,8 +178,10 @@ where
     }
 }
 
+/// An error found while compiling or running a program: the message, and the location in the
+/// program text it refers to, if known (see `parsing::render_error`).
 #[derive(Debug, Clone)]
-pub struct CompileError(pub String);
+pub struct CompileError(pub String, pub Option<Loc>);
 
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -183,15 +189,131 @@ impl std::fmt::Display for CompileError {
     }
 }
 
+/// Prefix of error messages that are reported as they are, as gawk-style `zawk: fatal: ...`
+/// errors, rather than wrapped as an internal runtime failure.
+pub const FATAL_PREFIX: &str = "fatal: ";
+
+/// Prefix of static errors found after parsing (e.g. a duplicate parameter or `return` outside a
+/// function) that gawk reports while parsing: they are reported as syntax errors, with exit code 1.
+pub const SYNTAX_PREFIX: &str = "syntax error: ";
+
+/// Whether errors of the running program show the calls leading to them. Read before generating
+/// code, which only tracks calls when this is set.
+pub fn backtrace_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("ZAWK_BACKTRACE").is_some_and(|v| !v.is_empty() && v != "0")
+    });
+    *ENABLED
+}
+
+/// A fatal error message in the gawk style: `zawk: fatal: msg`.
+pub fn fatal_message(msg: &str) -> String {
+    if msg.starts_with("zawk: ") {
+        msg.to_string()
+    } else if msg.starts_with(FATAL_PREFIX) {
+        format!("zawk: {}", msg)
+    } else {
+        format!("zawk: {}{}", FATAL_PREFIX, msg)
+    }
+}
+
+impl CompileError {
+    pub fn new(msg: String) -> CompileError {
+        CompileError(msg, None)
+    }
+
+    /// The error located at `loc`, unless it already has a (more precise) location.
+    pub fn with_loc(mut self, loc: Loc) -> CompileError {
+        self.1.get_or_insert(loc);
+        self
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        self.0.starts_with(FATAL_PREFIX)
+    }
+
+    /// The error reported as a syntax error; see `SYNTAX_PREFIX`.
+    pub fn syntax(mut self) -> CompileError {
+        self.0.insert_str(0, SYNTAX_PREFIX);
+        self
+    }
+
+    pub fn is_syntax(&self) -> bool {
+        self.0.starts_with(SYNTAX_PREFIX)
+    }
+}
+
+/// The message of an I/O error without the " (os error 2)" suffix of OS errors.
+pub fn io_error_reason(e: &std::io::Error) -> String {
+    let msg = e.to_string();
+    match msg.find(" (os error ") {
+        Some(i) => msg[..i].to_string(),
+        None => msg,
+    }
+}
+
+/// An input file operand that cannot be opened, carried through `io::Read` as the payload of an
+/// `io::Error` so that the main input loop can report it as gawk does:
+/// `cannot open file `nonexist' for reading: No such file or directory`.
+#[derive(Debug)]
+pub struct InputOpenError(pub String);
+
+impl InputOpenError {
+    pub fn new_io(path: &str, e: &std::io::Error) -> std::io::Error {
+        let msg = format!(
+            "cannot open file `{}' for reading: {}",
+            path,
+            io_error_reason(e)
+        );
+        std::io::Error::new(e.kind(), InputOpenError(msg))
+    }
+
+    /// The message of `e` if it is an `InputOpenError`.
+    pub fn message(e: &std::io::Error) -> Option<&str> {
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<InputOpenError>())
+            .map(|e| e.0.as_str())
+    }
+}
+
+impl std::fmt::Display for InputOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for InputOpenError {}
+
+/// Whether error messages include the location in the zawk sources where they were raised: only
+/// when the `ZAWK_DEBUG` environment variable is set, so that debug and release builds report
+/// errors identically (and the test suite passes under both).
+pub fn debug_errors() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("ZAWK_DEBUG").is_some())
+}
+
+impl CompileError {
+    /// An error raised at `loc` in the zawk sources; see `debug_errors`.
+    pub fn located(loc: &str, msg: String) -> CompileError {
+        if debug_errors() {
+            CompileError::new(format!("[{}] {}", loc, msg))
+        } else {
+            CompileError::new(msg)
+        }
+    }
+}
+
 macro_rules! err_raw {
     ($head:expr) => {
-        $crate::common::CompileError(
-                format!(concat!("[", file!(), ":", line!(), ":", column!(), "] ", $head))
+        $crate::common::CompileError::located(
+            concat!(file!(), ":", line!(), ":", column!()),
+            format!($head),
         )
     };
     ($head:expr, $($t:expr),+) => {
-        $crate::common::CompileError(
-                format!(concat!("[", file!(), ":", line!(), ":", column!(), "] ", $head), $($t),*)
+        $crate::common::CompileError::located(
+            concat!(file!(), ":", line!(), ":", column!()),
+            format!($head, $($t),*),
         )
     };
 }
@@ -199,6 +321,13 @@ macro_rules! err_raw {
 macro_rules! err {
     ($($x:tt)*) => {
         Err(err_raw!($($x)*))
+    };
+}
+
+// A static error reported as a syntax error; see `common::SYNTAX_PREFIX`.
+macro_rules! syntax_err {
+    ($($x:tt)*) => {
+        Err(err_raw!($($x)*).syntax())
     };
 }
 
@@ -213,17 +342,34 @@ macro_rules! eprintln_ignore {
     }};
 }
 
+// Like `println!`/`print!`, but for output of sub commands (`functions`, `lint`, `fmt` ...): a
+// closed pipe downstream (`zawk functions | head -3`) must not panic with "failed printing to
+// stdout", so write errors (EPIPE included) are ignored.
+macro_rules! println_ignore {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(&mut out, $($t)*);
+    }};
+}
+
+macro_rules! print_ignore {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = write!(&mut out, $($t)*);
+    }};
+}
+
 macro_rules! static_map {
     ($name:ident<$kty:ty, $vty:ty>, $([$k:expr, $v:expr]),*) => {
-        lazy_static::lazy_static! {
-            pub(crate) static ref $name: hashbrown::HashMap<$kty,$vty> = {
-                let mut m = hashbrown::HashMap::new();
-                $(
-                    m.insert($k, $v);
-                )*
-                m
-            };
-        }
+        pub(crate) static $name: std::sync::LazyLock<hashbrown::HashMap<$kty,$vty>> = std::sync::LazyLock::new(|| {
+            let mut m = hashbrown::HashMap::new();
+            $(
+                m.insert($k, $v);
+            )*
+            m
+        });
     }
 }
 
@@ -317,6 +463,12 @@ impl Notification {
 #[derive(Clone)]
 pub struct CancelSignal {
     state: Arc<AtomicI64>,
+    /// The code of the first thread that stopped through `exit!` (a fatal error or a write
+    /// error) rather than by a graceful `exit`. Such a worker never returns (it blocks until the
+    /// main thread exits the process), so the main thread must not join it.
+    aborted: Arc<AtomicI64>,
+    /// Set by the first worker that reports a fatal error, so that only it prints the message.
+    reported: Arc<AtomicBool>,
 }
 
 const SENTINEL: i64 = i64::MAX;
@@ -325,11 +477,18 @@ impl Default for CancelSignal {
     fn default() -> Self {
         Self {
             state: Arc::new(AtomicI64::new(SENTINEL)),
+            aborted: Arc::new(AtomicI64::new(SENTINEL)),
+            reported: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
 impl CancelSignal {
+    /// Claim the right to report a fatal error: true only for the first caller. Workers failing
+    /// on the same input at once would otherwise all print the same message.
+    pub fn claim_report(&self) -> bool {
+        !self.reported.swap(true, Ordering::AcqRel)
+    }
     pub fn get_code(&self) -> Option<i32> {
         let raw = self.state.load(Ordering::Acquire);
         if raw == SENTINEL {
@@ -337,6 +496,21 @@ impl CancelSignal {
         } else {
             Some(raw as i32)
         }
+    }
+    /// Cancel because this thread stops through `exit!` and will not return; see `aborted`.
+    pub fn abort(&self, code: i32) {
+        let _ = self.aborted.compare_exchange(
+            SENTINEL,
+            code as i64,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        self.cancel(code);
+    }
+    /// The code passed to the first [`CancelSignal::abort`], if any.
+    pub fn abort_code(&self) -> Option<i32> {
+        let raw = self.aborted.load(Ordering::Acquire);
+        (raw != SENTINEL).then_some(raw as i32)
     }
     pub fn cancelled(&self) -> bool {
         self.get_code().is_some()
@@ -457,5 +631,60 @@ mod tests {
             wl.insert(i);
         }
         assert_eq!(get_elems(&mut wl), (0i32..10).collect());
+    }
+}
+
+/// Stack size of the threads that run AWK programs. Code generated by the cranelift backend
+/// recurses on the native stack, so deep recursion in user-defined functions needs a large stack.
+/// The memory is only reserved; pages are committed as the stack grows.
+pub const PROGRAM_STACK_SIZE: usize = 1 << 30;
+
+/// Space left at the bottom of the program stack when checking for deep recursion: enough for
+/// one more user-defined function frame plus the runtime functions it calls.
+const STACK_RESERVE: usize = 16 << 20;
+
+/// Memory that user-defined function calls may use before failing with "function call nesting
+/// too deep": the native stack of the cranelift backend, and the heap-allocated call stack and
+/// saved registers of the interpreter.
+pub const CALL_STACK_BUDGET: usize = PROGRAM_STACK_SIZE - STACK_RESERVE;
+
+thread_local! {
+    /// Lowest stack address that user-defined function calls may reach; 0 means no limit.
+    static STACK_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn stack_pointer() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// Record the stack limit of the current thread, which must have been spawned with a stack of
+/// `PROGRAM_STACK_SIZE` bytes (see [`spawn_with_program_stack`]).
+#[inline(never)]
+pub fn init_stack_limit() {
+    let limit = stack_pointer().saturating_sub(CALL_STACK_BUDGET);
+    STACK_LIMIT.with(|l| l.set(limit));
+}
+
+/// Lowest stack address that user-defined function calls may reach on the current thread; 0 means
+/// no limit. Code generated by the cranelift backend compares the stack pointer with it.
+pub fn stack_limit() -> usize {
+    STACK_LIMIT.with(|l| l.get())
+}
+
+/// Run `f` on a new thread with a `PROGRAM_STACK_SIZE` stack and wait for its result.
+pub fn run_with_program_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let handle = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(PROGRAM_STACK_SIZE)
+        .spawn(move || {
+            init_stack_limit();
+            f()
+        })
+        .expect("failed to spawn the main thread");
+    match handle.join() {
+        Ok(t) => t,
+        Err(e) => std::panic::resume_unwind(e),
     }
 }

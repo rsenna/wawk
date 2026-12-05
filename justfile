@@ -1,23 +1,32 @@
-export LLVM_SYS_150_PREFIX := "/opt/homebrew/Cellar/llvm@15/15.0.7"
-
 build:
   cargo build
+
+# run agent check
+agent-check:
+  cargo av
+  cargo ab
+  cargo test --profile agent --features network-tests
 
 # build on Windows platform
 build-windows:
   cross build --no-default-features --target x86_64-pc-windows-gnu
-
-# build with LLVM backend
-build-llvm:
-  cargo build --features llvm_backend
 
 release:
   cargo build --release
   ls -al target/release/zawk
   cp target/release/zawk ~/bin/
 
+# display crate dependency tree and space
+crates:
+  cargo tree -e normal > crates.txt
+  cargo tree -d -e normal > crates-dup.txt          # 重复版本
+  cargo bloat --release --crates -n 60 > cargo-bloat.txt
+  cargo bloat --release -n 60 > cargo-bloat-fn.txt  # 按函数看
+  cargo build --release --bin zawk && ls -l target/release/zawk  # 真实 strip 后体积
+
 begin-file:
   cargo run --package zawk --bin zawk -- '{print $1}' demo.txt
+  cargo run --package zawk --bin zawk -- --stats  '{print $1}' demo.txt
 
 dump-prometheus:
   cargo run --package zawk --bin zawk -- dump --prometheus http://localhost:8081/actuator/prometheus
@@ -26,7 +35,7 @@ display-awk-file-help:
   cargo run --package zawk --bin zawk -- -f demo.awk --help
 
 run-local:
-  cargo run --package zawk --bin zawk -- -f demo.awk demo.txt
+  cargo run --package zawk --bin zawk -- -f demo.awk -v nick="Jackie" -v email="user@example.com" demo.txt
 
 run-local-2-file:
   rm -rf output.txt
@@ -102,6 +111,22 @@ run-to-json:
 run-from-json:
   cargo run --package zawk --bin zawk -- 'BEGIN{  arr=from_json("{\"name\": \"jackie\", \"age\": 18}"); print arr["name"] }' demo.txt
 
+run-jsonl:
+  cargo run --package zawk --bin zawk -- -i jsonl '{ print $FI["id"], $FI["name"], $FI["age"] }' tests/demo.jsonl
+
+run-jsonl-filter:
+  cargo run --package zawk --bin zawk -- -i jsonl '$FI["age"] >= 18 { n++; total += $FI["age"]; print $FI["name"] } END { print "adults:", n, total }' tests/demo.jsonl
+
+run-jsonl-to-csv:
+  cargo run --package zawk --bin zawk -- -i jsonl -o csv 'BEGIN { print "name", "age" } { print $FI["name"], $FI["age"] }' tests/demo.jsonl
+
+run-parquet:
+  cargo run --package zawk --bin zawk -- -i parquet '{ print $1, $FI["name"], $FI["age"] }' tests/demo.parquet
+
+run-markdown:
+  cargo run --package zawk --bin zawk -- -i markdown '{ print $FI["actor_id"], $FI["first_name"], $FI["last_name"] }' tests/demo.md
+  cargo run --package zawk --bin zawk -- -i markdown '{ print $FI["actor_id"], $FI["first_name"], $FI["last_name"] }' tests/demo.md
+
 run-from-csv:
   cargo run --package zawk --bin zawk -- 'BEGIN{  arr=from_csv("first,second"); print arr[1] }' demo.txt
 
@@ -133,7 +158,7 @@ run-nats-kv-get:
   cargo run --package zawk --bin zawk -- 'BEGIN{ print kv_get("nats://localhost:4222/bucket1","nick") }' demo.txt
 
 run-publish:
-  cargo run --package zawk --bin zawk -- 'END{ publish("notification", "Done") }' demo.txt
+  cargo run --package zawk --bin zawk -- 'END{ publish("desktop://notification", "Done") }' demo.txt
 
 run-mkbool:
   cargo run --package zawk --bin zawk -- 'BEGIN{ print mkbool("No") }' demo.txt
@@ -182,9 +207,6 @@ run-os-functions:
 
 run-sqlite-query:
   cargo run --package zawk --bin zawk -- 'BEGIN{ print sqlite_query("sqlite.db", "select nick,email,age from user")[1] }' demo.txt
-
-run-libsql-query:
-  cargo run --package zawk --bin zawk -- 'BEGIN{ print libsql_query("http://127.0.0.1:8080", "SELECT id, email FROM users")[1] }' demo.txt
 
 run-mysql-query:
   cargo run --package zawk --bin zawk -- 'BEGIN{ print mysql_query("mysql://root:123456@localhost:3306/test", "select id, name from people")[1] }' demo.txt
@@ -279,6 +301,9 @@ run-hex2rgb:
 run-rgb2hex:
   cargo run --package zawk --bin zawk -- 'BEGIN{ print rgb2hex(255,0,0) }' demo.txt
 
+run-color:
+  CLICOLOR_FORCE=1 cargo run --package zawk --bin zawk -- 'BEGIN{ print color("red+bold", "error"), color("green underline", "ok") }' demo.txt
+
 run-fake:
   cargo run --package zawk --bin zawk -- 'BEGIN{ print fake("name"), fake("name","cn") }' demo.txt
 
@@ -332,3 +357,94 @@ run-getenv:
 
 run-strlen:
   cargo run --package zawk --bin zawk -- 'BEGIN{print strlen("你好"), length("你好")}'
+
+run-jev:
+  cargo run --package zawk --bin zawk -- 'BEGIN{ print jev("Peking", "the capital of China or not?") }'
+
+run-jev_prob:
+  cargo run --package zawk --bin zawk -- 'BEGIN{ print jev_prob("I want a refund NOW", "the customer is angry") }'
+
+run-sugar:
+  cargo run --package zawk --bin zawk -- '$1' demo.txt
+
+run-parquet-output:
+  cargo run --package zawk --bin zawk -- -o parquet --out-file demo.parquet 'BEGIN {print "id:int32","name"} { print $2, $1 }' demo.txt
+
+run-include:
+  cargo run --package zawk --bin zawk -- --include tests/hello.awk 'BEGIN { print hello("Jackie") }'
+
+run-match:
+  cargo run --package zawk --bin zawk -- 'BEGIN { print match "fatal" { "info" => 1, "error" | "fatal" => 3, 3 => 3, /^W/ => 2, _ => 0 } }'
+  cargo run --package zawk --bin zawk -- 'BEGIN { local level = match "fatal" { "info" => 1, "error" | "fatal" => 3, 3 => 3, /^W/ => 2, _ => 0 };  print level }'
+
+# test NATS text format: nats pub logs.demo "hello world"
+run-nats:
+   cargo run --package zawk --bin zawk -- '{ print MSG_SUBJECT, MSG_BODY, ",",  $1} END {print "bye!"}' 'nats://localhost:4222/logs.>'
+
+# test NATS json format: nats pub topic1-json '{"name":"Jackie"}'
+run-nats-json:
+   cargo run --package zawk --bin zawk -- -i json '{ print "Hello", $FI["name"] }' 'nats://localhost:4222/topic1-json'
+
+# test Kafka text format
+run-kafka-publish:
+   cargo run --package zawk --bin zawk -- 'BEGIN{ publish("kafka://localhost:9092/topic1", "hello world")}'
+
+# test Kafka text format
+run-kafka-subscribe:
+   cargo run --package zawk --bin zawk -- '{ print MSG_SUBJECT, MSG_BODY, ",",  $1} END {print "bye!"}' 'kafka://localhost:9092/topic1?offset=earliest'
+
+# test Kafka json format
+run-kafka-json:
+   cargo run --package zawk --bin zawk -- -i json '{ print "Hello", $FI["name"] }' 'kafka://localhost:9092/topic1-json?offset=earliest'
+
+# run similar
+run-similar:
+   cargo run --package zawk --bin zawk -- 'BEGIN {print similar("hello", "helle") }'
+
+# run sqlite/mysql/postgresq query
+run-db-query:
+   cargo run --package zawk --bin zawk -- '{print $1, $2}' "sqlite://./tests/demo.sqlite3#user"
+   cargo run --package zawk --bin zawk -- '{print $1, $2}' "mysql://root:123456@127.0.0.1:3306/test#people"
+   cargo run --package zawk --bin zawk -- '{print $1, $2}' "postgresql://postgres:123456@127.0.0.1:15432/demo_db#people"
+
+# run excel
+run-excel:
+   cargo run --package zawk --bin zawk -- '{ print $1 }' tests/demo.xlsx
+   cargo run --package zawk --bin zawk -- -i xlsx '{ print $1 }' tests/demo.xlsx#sheet2
+   cargo run --package zawk --bin zawk --  -H '{ print $FI["name"], $FI["age"] }' tests/demo.xlsx
+
+run-try:
+   cargo run --package zawk --bin zawk --  'BEGIN { body = try http_get("https://httpbin.org/ip") else NONE; if(body["text"] !="") { print body["text"] } }'
+   cargo run --package zawk --bin zawk --  'BEGIN { body = try http_get("https://httpbin222.org/ip") else NONE; if(body["text"] =="") { print "error" } }'
+
+# run data_add
+run-date-add:
+   cargo run --package zawk --bin zawk -- 'BEGIN {print date_add(mktime("2024-01-31 10:00:00"), 1, "month") }'
+
+# run data_diff
+run-date-diff:
+   cargo run --package zawk --bin zawk -- 'BEGIN {print date_diff("day", mktime("2024-01-01"), mktime("2024-03-01")) }'
+
+# run to_iso8601
+run-to-iso8601:
+   cargo run --package zawk --bin zawk -- 'BEGIN {print to_iso8601(0) }'
+
+# run date_trunc
+run-date-trunc:
+   cargo run --package zawk --bin zawk -- 'BEGIN {print strftime("%F %T", date_trunc("week", mktime("2024-02-15 10:37:42"))) }'
+
+# run avro read
+run-avro-read:
+   cargo run --package zawk --bin zawk -- ' { print $2 } ' tests/demo.avro
+
+# run avro write
+run-avro-write:
+   cargo run --package zawk --bin zawk -- -o avro --out-file output.avro 'BEGIN { print "id:int", "name"}  { print $1, $2 } ' tests/demo.avro
+
+# run grok with Spring Boot/Tomcat log
+run-grok:
+   echo "2026-11-13T17:44:43.486+08:00  INFO 34441 --- [plantuml-service] [-30.234.168.215] o.a.c.c.C.[Tomcat].[localhost].[/]       : Initializing Spring DispatcherServlet 'dispatcherServlet'" | cargo run --package zawk --bin zawk -- -o csv '{ m = grok($0, "%{TIMESTAMP_ISO8601:timestamp}\\s+%{LOGLEVEL:level}\\s+%{INT:pid} --- \\[%{DATA:app}\\] \\[%{DATA:thread}\\] %{NOTSPACE:logger}\\s+: %{GREEDYDATA:message}"); print m["timestamp"], m["level"], m["pid"], m["app"], m["thread"], m["logger"], m["message"] }'
+
+# run dataframe
+run-dataframe:
+   cargo run --package zawk --bin zawk -- -f tests/demo-df.awk

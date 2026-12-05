@@ -1,27 +1,23 @@
 use crate::builtins;
 use crate::bytecode;
-use crate::cfg::{self, is_unused, Function, Ident, PrimExpr, PrimStmt, PrimVal, ProgramContext};
+use crate::cfg::{self, Function, Ident, PrimExpr, PrimStmt, PrimVal, ProgramContext, is_unused};
 use crate::codegen;
-#[cfg(feature = "llvm_backend")]
-use crate::codegen::llvm;
-use crate::common::{
-    CancelSignal, CompileError, Either, Graph, NodeIx, NumTy, Result, Stage, WorkList,
-};
+use crate::common::{CancelSignal, Either, Graph, NodeIx, NumTy, Result, Stage, WorkList};
 use crate::cross_stage;
-use crate::input_taint::TaintedStringAnalysis;
 use crate::pushdown::{FieldSet, UsedFieldAnalysis};
 use crate::runtime::{self, Str};
 use crate::string_constants::{self, StringConstantAnalysis};
+use crate::strnum_analysis::StrnumAnalysis;
 use crate::types;
 
-use hashbrown::{hash_map::Entry, HashMap, HashSet};
-use regex::bytes::Regex;
+use hashbrown::{HashMap, HashSet, hash_map::Entry};
 use smallvec::smallvec;
 
+use crate::compile::Ty::{MapIntFloat, MapIntInt, MapIntStr, MapStrFloat, MapStrInt, MapStrStr};
 use std::collections::VecDeque;
 use std::mem;
+use std::rc::Rc;
 use std::sync::Arc;
-use crate::compile::Ty::{MapIntFloat, MapIntInt, MapIntStr, MapStrFloat, MapStrInt, MapStrStr};
 
 pub(crate) const UNUSED: u32 = u32::MAX;
 pub(crate) const NULL_REG: u32 = UNUSED - 1;
@@ -134,17 +130,10 @@ fn visit_used_fields(stmt: &Instr, cur_func_id: NumTy, ufa: &mut UsedFieldAnalys
     }
 }
 
-fn visit_taint_analysis(stmt: &Instr, func_id: NumTy, tsa: &mut TaintedStringAnalysis) {
-    match stmt {
-        Either::Left(ll) => tsa.visit_ll(ll),
-        Either::Right(hl) => tsa.visit_hl(func_id, hl),
-    }
-}
-
 fn visit_string_constant_analysis<'a>(
     stmt: &Instr<'a>,
     func_id: NumTy,
-    sca: &mut StringConstantAnalysis<'a>,
+    sca: &mut StringConstantAnalysis,
 ) {
     match stmt {
         Either::Left(ll) => sca.visit_ll(ll),
@@ -158,10 +147,11 @@ pub(crate) fn bytecode<'a, LR: runtime::LineReader>(
     ff: impl runtime::writers::FileFactory,
     num_workers: usize,
 ) -> Result<bytecode::Interp<'a, LR>> {
-    Typer::init_from_ctx(ctx)?.to_interp(reader, ff, num_workers)
+    let mut typer = Typer::init_from_ctx(ctx)?;
+    typer.register_function_names(ctx);
+    typer.to_interp(reader, ff, num_workers)
 }
 
-#[cfg(test)]
 pub(crate) fn context_compiles<'a>(ctx: &mut cfg::ProgramContext<'a, &'a str>) -> Result<()> {
     Typer::init_from_ctx(ctx)?;
     Ok(())
@@ -172,56 +162,20 @@ pub(crate) fn used_fields<'a>(ctx: &mut cfg::ProgramContext<'a, &'a str>) -> Res
     Ok(Typer::init_from_ctx(ctx)?.used_fields)
 }
 
-#[cfg(feature = "llvm_backend")]
-pub(crate) fn dump_llvm<'a>(
+/// The input fields that a program reads: the used-field set and, when every `FI` lookup is by a
+/// constant key, those keys (None otherwise). Used to read only those columns of Parquet input,
+/// whose FI holds every constant key looked up in it.
+pub(crate) fn input_projection<'a>(
     ctx: &mut cfg::ProgramContext<'a, &'a str>,
-    cfg: llvm::Config,
-) -> Result<String> {
-    use llvm::Generator;
+) -> Result<(FieldSet, Option<Vec<String>>)> {
+    ctx.fi_holds_lookups = true;
     let mut typer = Typer::init_from_ctx(ctx)?;
-    unsafe {
-        let mut generator = Generator::init(&mut typer, cfg)?;
-        generator.dump_module()
-    }
-}
-
-#[cfg(all(test, feature = "llvm_backend", feature = "unstable"))]
-pub(crate) fn compile_llvm<'a>(
-    ctx: &mut cfg::ProgramContext<'a, &'a str>,
-    cfg: llvm::Config,
-) -> Result<()> {
-    use llvm::Generator;
-    let mut typer = Typer::init_from_ctx(ctx)?;
-    unsafe {
-        let mut generator = Generator::init(&mut typer, cfg)?;
-        generator.compile_main()
-    }
-}
-
-#[cfg(feature = "llvm_backend")]
-pub(crate) fn run_llvm<'a>(
-    ctx: &mut cfg::ProgramContext<'a, &'a str>,
-    reader: impl codegen::intrinsics::IntoRuntime,
-    ff: impl runtime::writers::FileFactory,
-    cfg: llvm::Config,
-    cancel_signal: CancelSignal,
-) -> Result<()> {
-    use llvm::Generator;
-    let mut typer = Typer::init_from_ctx(ctx)?;
-    let used_fields = typer.used_fields.clone();
-    let named_cols = typer.named_columns.take();
-    unsafe {
-        let generator = Generator::init(&mut typer, cfg)?;
-        codegen::run_main(
-            generator,
-            reader,
-            ff,
-            &used_fields,
-            named_cols,
-            cfg.num_workers,
-            cancel_signal,
-        )
-    }
+    let names = typer.named_columns.take().map(|cols| {
+        cols.iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect()
+    });
+    Ok((typer.used_fields.clone(), names))
 }
 
 pub(crate) fn run_cranelift<'a>(
@@ -233,8 +187,13 @@ pub(crate) fn run_cranelift<'a>(
 ) -> Result<()> {
     use codegen::clif::Generator;
     let mut typer = Typer::init_from_ctx(ctx)?;
+    typer.register_function_names(ctx);
     let used_fields = typer.used_fields.clone();
     let named_cols = typer.named_columns.take();
+    let named_cols = named_cols
+        .as_ref()
+        .map(|cols| cols.iter().map(|c| &c[..]).collect());
+    let uses_procinfo = typer.uses_procinfo;
     unsafe {
         let generator = Generator::init(&mut typer, cfg)?;
         codegen::run_main(
@@ -243,6 +202,7 @@ pub(crate) fn run_cranelift<'a>(
             ff,
             &used_fields,
             named_cols,
+            uses_procinfo,
             cfg.num_workers,
             cancel_signal,
         )
@@ -265,6 +225,8 @@ pub(crate) enum HighLevel {
     Ret(NumTy, Ty),
     Phi(NumTy, Ty, SmallVec<(NodeIx /*pred*/, NumTy /*register*/)>),
     DropIter(NumTy, Ty),
+    // The location (see `parsing::site_of`) of the instructions that follow in the block.
+    Loc(u32),
 }
 
 #[derive(Default)]
@@ -329,7 +291,7 @@ pub(crate) struct Typer<'a> {
     id_map: HashMap<
         // TODO: make newtypes for these different Ids?
         (
-            NumTy, /* cfg-level func id */
+            NumTy,        /* cfg-level func id */
             SmallVec<Ty>, /* arg types */
         ),
         NumTy, /* bytecode-level func id */
@@ -352,12 +314,15 @@ pub(crate) struct Typer<'a> {
     // For projection pushdown
     used_fields: FieldSet,
     // The fields referenced by name via the FI builtin variable
-    named_columns: Option<Vec<&'a [u8]>>,
-    // For rejecting suspcicious programs with commands.
-    taint_analysis: Option<TaintedStringAnalysis>,
+    named_columns: Option<Vec<Rc<[u8]>>>,
+    // See `ProgramContext::fi_holds_lookups`.
+    fi_holds_lookups: bool,
+    // Whether the program loads PROCINFO; if not, `PROCINFO["sorted_in"]` cannot be set and
+    // `for (k in a)` skips looking it up.
+    uses_procinfo: bool,
     // For analysis passes that introspect into the set of constant string values that will
     // dynamically be assigned to a register
-    string_constants: Option<StringConstantAnalysis<'a>>,
+    string_constants: Option<StringConstantAnalysis>,
     // Not used for bytecode generation.
     callgraph: Graph<HashSet<(NumTy, Ty)>, ()>,
 
@@ -402,14 +367,20 @@ pub(crate) struct Frame<'a> {
     exit: NodeIx,
     pub locals: HashMap<Ident, (u32, Ty)>,
     pub arg_regs: SmallVec<NumTy>,
+    // String registers holding values marked as strnums (see strnum_analysis).
+    pub strnum_sources: SmallVec<NumTy>,
     pub cfg: Cfg<'a>,
     pub is_called: bool,
 }
 
 impl<'a> Frame<'a> {
+    pub(crate) fn id(&self) -> NumTy {
+        self.cur_ident
+    }
+
     fn load_slots(
         &mut self,
-        regs: impl Iterator<Item=(NumTy, Ty)>,
+        regs: impl Iterator<Item = (NumTy, Ty)>,
         ctr: &mut SlotCounter,
     ) -> Result<()> {
         let stream = self.cfg.node_weight_mut(self.entry).unwrap();
@@ -423,7 +394,7 @@ impl<'a> Frame<'a> {
     }
     fn store_slots(
         &mut self,
-        regs: impl Iterator<Item=(NumTy, Ty)>,
+        regs: impl Iterator<Item = (NumTy, Ty)>,
         ctr: &mut SlotCounter,
     ) -> Result<()> {
         let stream = self.cfg.node_weight_mut(self.exit).unwrap();
@@ -504,21 +475,39 @@ fn accum(inst: &Instr, mut f: impl FnMut(NumTy, Ty)) {
     match inst {
         Left(ll) => ll.accum(f),
         Right(Call {
-                  dst_reg,
-                  dst_ty,
-                  args,
-                  ..
-              }) => {
+            dst_reg,
+            dst_ty,
+            args,
+            ..
+        }) => {
             f(*dst_reg, *dst_ty);
             for (reg, ty) in args.iter().cloned() {
                 f(reg, ty)
             }
         }
         Right(Ret(reg, ty)) | Right(Phi(reg, ty, _)) | Right(DropIter(reg, ty)) => f(*reg, *ty),
+        Right(Loc(_)) => {}
     }
 }
 
 impl<'a> Typer<'a> {
+    /// Names the frames in backtraces. A frame is a function compiled for some argument types.
+    fn register_function_names(&self, ctx: &cfg::ProgramContext<'a, &'a str>) {
+        if !crate::common::backtrace_enabled() {
+            return;
+        }
+        let names =
+            self.frames
+                .iter()
+                .map(|frame| match &ctx.funcs[frame.src_function as usize].name {
+                    cfg::FunctionName::Begin => "BEGIN".to_string(),
+                    cfg::FunctionName::MainLoop => "main".to_string(),
+                    cfg::FunctionName::End => "END".to_string(),
+                    cfg::FunctionName::Named(name) => name.to_string(),
+                });
+        crate::parsing::set_function_names(names.collect());
+    }
+
     pub fn stage(&self) -> Stage<usize> {
         self.main_offset.clone()
     }
@@ -530,9 +519,12 @@ impl<'a> Typer<'a> {
         ff: impl runtime::writers::FileFactory,
         num_workers: usize,
     ) -> Result<bytecode::Interp<'a, LR>> {
-        let instrs = self.to_bytecode()?;
+        let (instrs, sites) = self.to_bytecode()?;
         let cols = self.named_columns.take();
-        Ok(bytecode::Interp::new(
+        let cols = cols
+            .as_ref()
+            .map(|cols| cols.iter().map(|c| &c[..]).collect());
+        let mut interp = bytecode::Interp::new(
             instrs,
             self.stage(),
             num_workers,
@@ -541,13 +533,17 @@ impl<'a> Typer<'a> {
             ff,
             &self.used_fields,
             cols,
-        ))
+        );
+        interp.set_uses_procinfo(self.uses_procinfo);
+        interp.set_sites(sites);
+        Ok(interp)
     }
 
     // At initialization time, we generate Either<LL, HL>, this function lowers the HL into LL.
     #[allow(clippy::wrong_self_convention)]
-    fn to_bytecode(&mut self) -> Result<Vec<Vec<LL<'a>>>> {
+    fn to_bytecode(&mut self) -> Result<(Vec<Vec<LL<'a>>>, Vec<bytecode::Sites>)> {
         let mut res = vec![vec![]; self.frames.len()];
+        let mut sites = vec![bytecode::Sites::default(); self.frames.len()];
         let ret_regs: Vec<_> = (0..self.frames.len())
             .map(|i| {
                 let ret_ty = self.func_info[i].ret_ty;
@@ -565,6 +561,7 @@ impl<'a> Typer<'a> {
                 continue;
             }
             let instrs = &mut res[i];
+            let frame_sites = &mut sites[i];
             bb_map.clear();
             bb_map.reserve(frame.cfg.node_count());
             jmps.clear();
@@ -600,16 +597,17 @@ impl<'a> Typer<'a> {
 
             for (j, n) in frame.cfg.raw_nodes().iter().enumerate() {
                 bb_map.push(instrs.len());
+                frame_sites.push((instrs.len(), 0));
                 use HighLevel::*;
                 for stmt in &n.weight.insts {
                     match stmt {
                         Either::Left(ll) => instrs.push(ll.clone()),
                         Either::Right(Call {
-                                          func_id,
-                                          dst_reg,
-                                          dst_ty,
-                                          args,
-                                      }) => {
+                            func_id,
+                            dst_reg,
+                            dst_ty,
+                            args,
+                        }) => {
                             // args have already been normalized, and return type already matches.
                             // All we need to do is push local variables (to avoid clobbers) and
                             // push args onto the stack.
@@ -661,6 +659,7 @@ impl<'a> Typer<'a> {
                         Either::Right(Phi(_, _, _)) => {}
                         // we do not explicitly drop iterators in the bytecode interpreter.
                         Either::Right(DropIter(_, _)) => {}
+                        Either::Right(Loc(site)) => frame_sites.push((instrs.len(), *site)),
                     }
                 }
 
@@ -695,9 +694,14 @@ impl<'a> Typer<'a> {
                     if let Some(reg) = *frame.cfg.edge_weight(eix).unwrap() {
                         jmps.push(instrs.len());
                         instrs.push(LL::JmpIf(reg.into(), dst.into()));
-                    } else if dst != j + 1 {
-                        jmps.push(instrs.len());
-                        instrs.push(LL::Jmp(dst.into()));
+                    } else {
+                        if dst != j + 1 {
+                            jmps.push(instrs.len());
+                            instrs.push(LL::Jmp(dst.into()));
+                        }
+                        // Edges after an unconditional branch are unreachable; emitting them
+                        // would turn an elided fallthrough into a jump to the wrong block.
+                        break;
                     }
                 }
             }
@@ -709,17 +713,17 @@ impl<'a> Typer<'a> {
                 }
             }
         }
-        Ok(res)
+        Ok((res, sites))
     }
 
     fn init_from_ctx(pc: &mut ProgramContext<'a, &'a str>) -> Result<Typer<'a>> {
         // Type-check the code, then initialize a Typer, assigning registers to local
         // and global variables.
 
-        let mut generator = Typer::default();
-        if !pc.allow_arbitrary_commands {
-            generator.taint_analysis = Some(Default::default());
-        }
+        let mut generator = Typer {
+            fi_holds_lookups: pc.fi_holds_lookups,
+            ..Default::default()
+        };
         if pc.fold_regex_constants || pc.parse_header {
             generator.string_constants = Some(StringConstantAnalysis::from_config(
                 string_constants::Config {
@@ -801,7 +805,7 @@ impl<'a> Typer<'a> {
                 func_info: &generator.func_info,
                 stream: &mut stream,
             }
-                .process_function(&pc.funcs[src_func])?;
+            .process_function(&pc.funcs[src_func])?;
         }
         // TODO: mark used frames first and then exclude them from the analyses?
         generator.run_analyses()?;
@@ -812,38 +816,91 @@ impl<'a> Typer<'a> {
 
     fn run_analyses(&mut self) -> Result<()> {
         let mut ufa = UsedFieldAnalysis::default();
+        ufa.set_fi_holds_lookups(self.fi_holds_lookups);
+        let mut sna = StrnumAnalysis::default();
+        // Function parameters may be strnums (or arrays of strnums), and columns, depending on
+        // the callers.
+        let params: Vec<cfg::SmallVec<(NumTy, Ty)>> = self
+            .frames
+            .iter()
+            .zip(self.func_info.iter())
+            .map(|(frame, info)| {
+                frame
+                    .arg_regs
+                    .iter()
+                    .cloned()
+                    .zip(info.arg_tys.iter().cloned())
+                    .collect()
+            })
+            .collect();
+        ufa.set_params(params.clone());
+        if let Some(sca) = &mut self.string_constants {
+            sca.set_params(params.clone());
+        }
+        sna.set_params(params);
         let mut refs = SmallVec::new();
+        // Regexes depend on IGNORECASE at runtime when the program assigns it, so they are not
+        // folded into constants.
+        let sets_ignorecase = self.frames.iter().any(|frame| {
+            frame.cfg.raw_nodes().iter().any(|bb| {
+                bb.weight.insts.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        Either::Left(LL::StoreVarInt(builtins::Variable::IGNORECASE, _))
+                    )
+                })
+            })
+        });
+        self.uses_procinfo = self.frames.iter().any(|frame| {
+            frame.cfg.raw_nodes().iter().any(|bb| {
+                bb.weight.insts.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        Either::Left(LL::LoadVarStrStrMap(_, builtins::Variable::PROCINFO))
+                    )
+                })
+            })
+        });
+        // Global string variables hold the uninitialized value until they are assigned.
+        for (reg, ty) in self.regs.globals.values() {
+            if *ty == Ty::Str {
+                sna.add_uninit_source(*reg);
+            }
+        }
         for (fix, frame) in self.frames.iter().enumerate() {
+            for reg in frame.strnum_sources.iter() {
+                sna.add_source(*reg, Ty::Str);
+            }
             for (bbix, bb) in frame.cfg.raw_nodes().iter().enumerate() {
                 for (stmtix, stmt) in bb.weight.insts.iter().enumerate() {
                     // not tracking function calls
                     visit_used_fields(stmt, frame.cur_ident, &mut ufa);
-                    if let Some(tsa) = &mut self.taint_analysis {
-                        visit_taint_analysis(stmt, frame.cur_ident, tsa)
+                    match stmt {
+                        Either::Left(ll) => sna.visit_ll(ll),
+                        Either::Right(hl) => sna.visit_hl(frame.cur_ident, hl),
                     }
                     if let Some(sca) = &mut self.string_constants {
-                        if sca.cfg().query_regex {
-                            if let Either::Left(LL::IsMatch(_, _, pat))
-                            | Either::Left(LL::Match(_, _, pat)) = stmt
+                        if sca.cfg().query_regex && !sets_ignorecase
+                            && let Either::Left(
+                                LL::IsMatch(_, _, pat)
+                                | LL::Match(_, _, pat)
+                                | LL::Sub(_, pat, _, _)
+                                | LL::GSub(_, pat, _, _)
+                                | LL::GenSubDynamic(_, pat, _, _, _)
+                                | LL::SplitInt(_, _, _, pat)
+                                | LL::SplitStr(_, _, _, pat)
+                                | LL::SplitSeps { pat, .. },
+                            ) = stmt
                             {
                                 refs.push((fix, bbix, stmtix, *pat));
                             }
-                        }
                         visit_string_constant_analysis(stmt, frame.cur_ident, sca)
                     }
                 }
             }
         }
         self.used_fields = ufa.solve();
-        if let Some(tsa) = &mut self.taint_analysis {
-            if !tsa.ok() {
-                return err!(concat!(
-                    "command potentially containing interpolated user ",
-                    "input detected.\nIf this is a false positive, you can pass the -A flag ",
-                    "to bypass this check."
-                ));
-            }
-        }
+        self.refine_string_comparisons(&mut sna);
 
         if let Some(sca) = &mut self.string_constants {
             let mut strs = Vec::new();
@@ -855,12 +912,40 @@ impl<'a> Typer<'a> {
                     if strs.len() != 1 {
                         continue;
                     }
-                    let text = std::str::from_utf8(strs[0]).map_err(|e| {
-                        CompileError(format!("regex patterns must be valid UTF-8: {}", e))
-                    })?;
-                    let re = Arc::new(Regex::new(text).map_err(|err| {
-                        CompileError(format!("regex parse error during compilation: {}", err))
-                    })?);
+                    let inst = &self.frames[frame]
+                        .cfg
+                        .node_weight(NodeIx::new(bb))
+                        .unwrap()
+                        .insts[stmt];
+                    // split() treats an empty separator, " " and single characters specially
+                    // rather than as regexes (see `RegexCache::split_internal`).
+                    let is_split = matches!(
+                        inst,
+                        Either::Left(
+                            LL::SplitInt(..)
+                                | LL::SplitStr(..)
+                                | LL::SplitSeps {
+                                    patsplit: false,
+                                    ..
+                                }
+                        )
+                    );
+                    // Invalid patterns are left to the runtime, which reports errors only if
+                    // the instruction actually executes (it may be in unreachable code).
+                    let Ok(text) = std::str::from_utf8(&strs[0]) else {
+                        continue;
+                    };
+                    if is_split && text.chars().count() <= 1 {
+                        continue;
+                    }
+                    let Ok(re) = runtime::awk_regex::compile(text) else {
+                        continue;
+                    };
+                    let re = Arc::new(re);
+                    // extract_anchored_literal parses the pattern in the syntax of `regex`.
+                    // It compiled above, so it translates.
+                    let text = runtime::awk_regex::translate(text).unwrap();
+                    let text = text.as_str();
                     // TODO: finish up
                     let inst = self.frames[frame]
                         .cfg
@@ -880,6 +965,25 @@ impl<'a> Typer<'a> {
                         Either::Left(LL::Match(dst, s, _)) => {
                             Either::Left(LL::MatchConst(*dst, *s, re))
                         }
+                        Either::Left(LL::Sub(res, _, s, in_s)) => {
+                            Either::Left(LL::SubConst(*res, re, *s, *in_s))
+                        }
+                        Either::Left(LL::GSub(res, _, s, in_s)) => {
+                            Either::Left(LL::GSubConst(*res, re, *s, *in_s))
+                        }
+                        Either::Left(LL::GenSubDynamic(res, _, s, how, in_s)) => {
+                            Either::Left(LL::GenSubConst(*res, re, *s, *how, *in_s))
+                        }
+                        Either::Left(LL::SplitInt(flds, to_split, arr, _)) => {
+                            Either::Left(LL::SplitIntConst(*flds, *to_split, *arr, re))
+                        }
+                        Either::Left(LL::SplitStr(flds, to_split, arr, _)) => {
+                            Either::Left(LL::SplitStrConst(*flds, *to_split, *arr, re))
+                        }
+                        Either::Left(LL::SplitSeps { re: folded, .. }) => {
+                            *folded = Some(re);
+                            continue;
+                        }
                         _ => {
                             return err!(
                                 "unexpected instruction during regex constant folding: {:?}",
@@ -898,6 +1002,81 @@ impl<'a> Typer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Compare string operands that cannot be strnums as plain strings, test the truth of strings
+    /// that cannot be strnums by their emptiness alone, parse the arguments of strtonum() that
+    /// cannot be strnums by their octal and hexadecimal prefixes, format (s)printf arguments
+    /// that cannot be strnums as strings, report the typeof() of strings that cannot be
+    /// strnums as "string", and asort() arrays whose values cannot be strnums as strings.
+    fn refine_string_comparisons(&mut self, sna: &mut StrnumAnalysis) {
+        use crate::bytecode::Accum;
+        use runtime::compare::StrKind;
+        let refine = |sna: &mut StrnumAnalysis, kind: &mut StrKind, reg: NumTy| {
+            if *kind == StrKind::Strnum && !sna.may_be_strnum(reg) {
+                *kind = if sna.may_be_uninit(reg) {
+                    StrKind::MaybeUninit
+                } else {
+                    StrKind::Str
+                };
+            }
+        };
+        for frame in self.frames.iter_mut() {
+            for bb in frame.cfg.node_weights_mut() {
+                for stmt in bb.insts.iter_mut() {
+                    match stmt {
+                        Either::Left(LL::CmpStr {
+                            l,
+                            r,
+                            l_kind,
+                            r_kind,
+                            ..
+                        }) => {
+                            refine(sna, l_kind, l.reflect().0);
+                            refine(sna, r_kind, r.reflect().0);
+                        }
+                        Either::Left(LL::CmpStrNum { s, s_kind, .. }) => {
+                            refine(sna, s_kind, s.reflect().0)
+                        }
+                        // `NotStr` is not refined: any string that looks like a zero is false,
+                        // strnum or not, so `if (s)` agrees with `s ?? d`.
+                        Either::Left(LL::AwkStrtonum(_, text, strnum))
+                        | Either::Left(LL::TypeOfString(_, text, strnum)) => {
+                            let mut kind = if *strnum {
+                                StrKind::Strnum
+                            } else {
+                                StrKind::Str
+                            };
+                            refine(sna, &mut kind, text.reflect().0);
+                            *strnum = kind == StrKind::Strnum;
+                        }
+                        Either::Left(LL::Asort {
+                            src,
+                            src_ty,
+                            strnum,
+                            ..
+                        }) => {
+                            if *strnum && src_ty.val().ok() == Some(Ty::Str) {
+                                *strnum = sna.map_may_have_strnums(*src, *src_ty);
+                            }
+                        }
+                        Either::Left(LL::Printf { args, strnum, .. })
+                        | Either::Left(LL::Sprintf { args, strnum, .. }) => {
+                            for ((reg, _), strnum) in args.iter().zip(strnum.iter_mut()) {
+                                let mut kind = if *strnum {
+                                    StrKind::Strnum
+                                } else {
+                                    StrKind::Str
+                                };
+                                refine(sna, &mut kind, *reg);
+                                *strnum = kind == StrKind::Strnum;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     fn mark_used_frames(&mut self) {
@@ -952,22 +1131,27 @@ impl<'a> Typer<'a> {
             // closure.
             let stats = &self.regs.stats;
             let cg = &mut self.callgraph;
+            let mut visit = |reg: NumTy, ty: Ty| {
+                if reg == UNUSED {
+                    return;
+                }
+                match stats.get_status(reg, ty) {
+                    RegStatus::Global => {
+                        cg.node_weight_mut(NodeIx::new(i))
+                            .unwrap()
+                            .insert((reg, ty));
+                    }
+                    RegStatus::Ret | RegStatus::Local => {}
+                }
+            };
             for bb in frame.cfg.raw_nodes() {
                 for stmt in &bb.weight.insts {
-                    accum(stmt, |reg, ty| {
-                        if reg == UNUSED {
-                            return;
-                        }
-                        match stats.get_status(reg, ty) {
-                            RegStatus::Global => {
-                                cg.node_weight_mut(NodeIx::new(i))
-                                    .unwrap()
-                                    .insert((reg, ty));
-                            }
-                            RegStatus::Ret | RegStatus::Local => {}
-                        }
-                    });
+                    accum(stmt, &mut visit);
                 }
+            }
+            // Branch conditions are Int registers on the edges, e.g. `if (g)` on a global `g`.
+            for cond in frame.cfg.edge_weights().flatten() {
+                visit(*cond, Ty::Int);
             }
         }
 
@@ -1020,10 +1204,29 @@ impl<'a, 'b> View<'a, 'b> {
     fn process_function(&mut self, func: &Function<'a, &'a str>) -> Result<()> {
         self.frame.entry = func.entry;
         self.frame.exit = func.exit;
-        // Record registers for arguments.
-        for arg in func.args.iter() {
-            let (reg, _) = self.reg_of_ident(&arg.id);
-            self.frame.arg_regs.push(reg);
+        // Record registers for arguments. A parameter written in place by the body (the target
+        // of `sub`/`gsub`) gets the type of what is written (a string) even when the caller
+        // passes a number: the argument is then popped at the type it is passed with, into a
+        // fresh register, and converted to the parameter's type on entry.
+        let arg_tys = self.func_info[self.frame.cur_ident as usize]
+            .arg_tys
+            .clone();
+        let mut conversions = SmallVec::<(u32, Ty, u32, Ty)>::new();
+        for (i, arg) in func.args.iter().enumerate() {
+            let (reg, ty) = self.reg_of_ident(&arg.id);
+            match arg_tys.get(i).copied() {
+                Some(arg_ty)
+                    if arg_ty != ty
+                        && reg != UNUSED
+                        && matches!(arg_ty, Ty::Int | Ty::Float | Ty::Str)
+                        && matches!(ty, Ty::Int | Ty::Float | Ty::Str) =>
+                {
+                    let tmp = self.regs.stats.reg_of_ty(arg_ty);
+                    conversions.push((reg, ty, tmp, arg_ty));
+                    self.frame.arg_regs.push(tmp);
+                }
+                _ => self.frame.arg_regs.push(reg),
+            }
         }
         // Allocate basic blocks in CFG.
         for _ in 0..func.cfg.node_count() {
@@ -1031,6 +1234,11 @@ impl<'a, 'b> View<'a, 'b> {
         }
         // Fill them in.
         for (i, n) in func.cfg.raw_nodes().iter().enumerate() {
+            if i == func.entry.index() {
+                for (dst, dst_ty, src, src_ty) in conversions.drain(..) {
+                    self.convert(dst, dst_ty, src, src_ty)?;
+                }
+            }
             for stmt in n.weight.q.iter() {
                 self.stmt(stmt)?;
             }
@@ -1049,14 +1257,29 @@ impl<'a, 'b> View<'a, 'b> {
                         let (mut reg, ty) = self.get_reg(val)?;
                         match ty {
                             Ty::Int => {}
-                            Ty::Null | Ty::Float => {
+                            Ty::Null => {
                                 let dst = self.regs.stats.reg_of_ty(Ty::Int);
                                 self.convert(dst, Ty::Int, reg, ty)?;
                                 reg = dst;
                             }
-                            Ty::Str => {
+                            Ty::Float => {
+                                // A float is true unless it equals zero: 0.5 and NaN are true
+                                // (truncating to an integer would make them false).
+                                let zero = self.regs.stats.reg_of_ty(Ty::Float);
+                                self.pushl(LL::StoreConstFloat(zero.into(), 0.0));
+                                let is_zero = self.regs.stats.reg_of_ty(Ty::Int);
+                                self.pushl(LL::EQFloat(is_zero.into(), reg.into(), zero.into()));
                                 let dst = self.regs.stats.reg_of_ty(Ty::Int);
-                                self.pushl(LL::LenStr(dst.into(), reg.into()));
+                                self.pushl(LL::Not(dst.into(), is_zero.into()));
+                                reg = dst;
+                            }
+                            Ty::Str => {
+                                // A string is true unless it is false as `!s` is (empty, or a
+                                // strnum equal to zero).
+                                let not = self.regs.stats.reg_of_ty(Ty::Int);
+                                self.pushl(LL::NotStr(not.into(), reg.into(), true));
+                                let dst = self.regs.stats.reg_of_ty(Ty::Int);
+                                self.pushl(LL::Not(dst.into(), not.into()));
                                 reg = dst;
                             }
                             _ => return err!("invalid type for branch: {:?} :: {:?}", val, ty),
@@ -1187,7 +1410,9 @@ impl<'a, 'b> View<'a, 'b> {
             (Null, _) => return Ok(()),
             (Float, Null) => LL::StoreConstFloat(dst_reg.into(), Default::default()),
             (Int, Null) => LL::StoreConstInt(dst_reg.into(), Default::default()),
-            (Str, Null) => LL::StoreConstStr(dst_reg.into(), Default::default()),
+            (Str, Null) => LL::StoreConstStr(dst_reg.into(), runtime::Str::uninit().into()),
+            // `try E else array` when `E` has no value.
+            (dst, Null) if dst.is_array() => LL::AllocMap(dst, dst_reg),
             (Float, Int) => LL::IntToFloat(dst_reg.into(), src_reg.into()),
             (Str, Int) => LL::IntToStr(dst_reg.into(), src_reg.into()),
 
@@ -1199,6 +1424,22 @@ impl<'a, 'b> View<'a, 'b> {
             (dst, src) => {
                 if dst == src {
                     return self.mov(dst_reg, src_reg, dst);
+                }
+                // Normally reported with the variable's name during type inference.
+                if src.is_array() && !dst.is_array() {
+                    return err!("attempt to use an array in a scalar context");
+                }
+                if dst.is_array() && !src.is_array() {
+                    return err!("attempt to use a scalar value as an array");
+                }
+                // Normally reported during type inference, e.g. as arrays of different types
+                // passed to the same function parameter.
+                if dst.is_array() && src.is_array() {
+                    return err!(
+                        "cannot use an array of type {:?} where an array of type {:?} is expected",
+                        src,
+                        dst
+                    );
                 }
                 return err!(
                     "invalid attempt to convert or move dst={:?} src={:?}",
@@ -1213,6 +1454,11 @@ impl<'a, 'b> View<'a, 'b> {
 
     // Store values into a register at a given type, converting if necessary.
     fn store(&mut self, dst_reg: u32, dst_ty: Ty, src: &PrimVal<'a>) -> Result<()> {
+        // Storing a variable or literal has no side effects: nothing to do if the result is
+        // unused (e.g. expression statements like `BEGIN{1}`).
+        if dst_reg == UNUSED {
+            return Ok(());
+        }
         match src {
             PrimVal::Var(id) => {
                 let (src_reg, src_ty) = self.reg_of_ident(id);
@@ -1328,6 +1574,25 @@ impl<'a, 'b> View<'a, 'b> {
         ) {
             if aty == cty {
                 *creg = areg;
+            } else if matches!(bf, IntFunc(_)) && matches!(aty, Ty::Float | Ty::Str) {
+                // Bitwise builtins take the bit pattern of their arguments, not the saturated
+                // integer value (so `and(2^63, 1)` is 0, not `i64::MAX & 1`).
+                let freg = if aty == Ty::Float {
+                    areg
+                } else {
+                    let freg = self.regs.stats.reg_of_ty(Ty::Float);
+                    self.convert(freg, Ty::Float, areg, aty)?;
+                    freg
+                };
+                let reg = self.regs.stats.reg_of_ty(cty);
+                self.pushl(LL::FloatToBits(reg.into(), freg.into()));
+                *creg = reg;
+            } else if matches!(bf, Decimal(_) | DecCmp) && aty == Ty::Float && cty == Ty::Str {
+                // `dec_*` work on decimal text: a float argument becomes its shortest round-trip
+                // form, not CONVFMT's `%.6g` (`dec_add(1234567.89, 0)` is "1234567.89").
+                let reg = self.regs.stats.reg_of_ty(cty);
+                self.pushl(LL::FloatToStrExact(reg.into(), areg.into()));
+                *creg = reg;
             } else {
                 let reg = self.regs.stats.reg_of_ty(cty);
 
@@ -1369,13 +1634,27 @@ impl<'a, 'b> View<'a, 'b> {
         //    registers" within a function), but for now we are keeping things simple.
 
         match bf {
+            // These have no side effects: drop them when the result is unused (`!x;`).
+            Unop(Column) | Unop(Not) | Unop(Neg) | Unop(Pos) if res_reg == UNUSED => {}
             Unop(Column) => self.pushl(LL::GetColumn(res_reg.into(), conv_regs[0].into())),
-            Unop(Not) => self.pushl(if conv_tys[0] == Ty::Str {
-                LL::NotStr(res_reg.into(), conv_regs[0].into())
-            } else {
-                debug_assert_eq!(conv_tys[0], Ty::Int);
-                LL::Not(res_reg.into(), conv_regs[0].into())
-            }),
+            Unop(Not) => match conv_tys[0] {
+                // Treated as a strnum: any string that looks like a zero is false.
+                Ty::Str => self.pushl(LL::NotStr(res_reg.into(), conv_regs[0].into(), true)),
+                // !x for a float is x == 0: !0.25 is 0, not !int(0.25).
+                Ty::Float => {
+                    let zero = self.regs.stats.reg_of_ty(Ty::Float);
+                    self.pushl(LL::StoreConstFloat(zero.into(), 0.0));
+                    self.pushl(LL::EQFloat(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        zero.into(),
+                    ))
+                }
+                _ => {
+                    debug_assert_eq!(conv_tys[0], Ty::Int);
+                    self.pushl(LL::Not(res_reg.into(), conv_regs[0].into()))
+                }
+            },
             Unop(Neg) => self.pushl(if conv_tys[0] == Ty::Float {
                 LL::NegFloat(res_reg.into(), conv_regs[0].into())
             } else {
@@ -1388,8 +1667,63 @@ impl<'a, 'b> View<'a, 'b> {
             Binop(Div) => gen_op!(Div, [Float, Div]),
             Binop(Pow) => gen_op!(Pow, [Float, Pow]),
             Binop(Mod) => gen_op!(Mod, [Float, ModFloat], [Int, ModInt]),
+            Binop(Concat) if conv_regs.len() > 2 => {
+                if res_reg != UNUSED {
+                    let args = conv_regs.iter().map(|r| (*r).into()).collect();
+                    self.pushl(LL::ConcatN(res_reg.into(), args));
+                }
+            }
             Binop(Concat) => gen_op!(Concat, [Str, Concat]),
             Binop(IsMatch) => gen_op!(IsMatch, [Str, IsMatch]),
+            // Comparisons with a string operand follow awk's strnum rules. Strings start out as
+            // possible strnums; `run_analyses` refines this with the strnum analysis.
+            Binop(LT) | Binop(GT) | Binop(LTE) | Binop(GTE) | Binop(EQ)
+                if conv_tys[0] == Ty::Str || conv_tys[1] == Ty::Str =>
+            {
+                use runtime::compare::{CmpOp, StrKind};
+                if res_reg != UNUSED {
+                    let op = match bf {
+                        Binop(LT) => CmpOp::Lt,
+                        Binop(GT) => CmpOp::Gt,
+                        Binop(LTE) => CmpOp::Lte,
+                        Binop(GTE) => CmpOp::Gte,
+                        _ => CmpOp::Eq,
+                    };
+                    let kind = |ty: Ty| {
+                        if ty == Ty::Null {
+                            StrKind::Uninit
+                        } else {
+                            StrKind::Strnum
+                        }
+                    };
+                    self.pushl(match (conv_tys[0], conv_tys[1]) {
+                        (Ty::Str, Ty::Str) => LL::CmpStr {
+                            op,
+                            dst: res_reg.into(),
+                            l: conv_regs[0].into(),
+                            r: conv_regs[1].into(),
+                            l_kind: kind(args_tys[0]),
+                            r_kind: kind(args_tys[1]),
+                        },
+                        (Ty::Str, _) => LL::CmpStrNum {
+                            op,
+                            dst: res_reg.into(),
+                            s: conv_regs[0].into(),
+                            n: conv_regs[1].into(),
+                            s_kind: kind(args_tys[0]),
+                            str_on_right: false,
+                        },
+                        (_, _) => LL::CmpStrNum {
+                            op,
+                            dst: res_reg.into(),
+                            s: conv_regs[1].into(),
+                            n: conv_regs[0].into(),
+                            s_kind: kind(args_tys[1]),
+                            str_on_right: true,
+                        },
+                    });
+                }
+            }
             Binop(LT) => gen_op!(LT, [Float, LTFloat], [Int, LTInt], [Str, LTStr]),
             Binop(GT) => gen_op!(GT, [Float, GTFloat], [Int, GTInt], [Str, GTStr]),
             Binop(LTE) => gen_op!(LTE, [Float, LTEFloat], [Int, LTEInt], [Str, LTEStr]),
@@ -1399,21 +1733,66 @@ impl<'a, 'b> View<'a, 'b> {
                 if res_reg != UNUSED {
                     match ff.arity() {
                         1 => self.pushl(LL::Float1(*ff, res_reg.into(), conv_regs[0].into())),
-                        2 => self.pushl(LL::Float2(*ff, res_reg.into(), conv_regs[0].into(), conv_regs[1].into())),
-                        a => return err!("only known float functions have arity 1 and 2, but this one has arity {}", a),
+                        2 => self.pushl(LL::Float2(
+                            *ff,
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
+                        a => {
+                            return err!(
+                                "only known float functions have arity 1 and 2, but this one has arity {}",
+                                a
+                            );
+                        }
                     }
                 }
             }
+            // Bitwise functions fail on negative values, so they run even when their result is
+            // unused.
             IntFunc(bw) => {
-                if res_reg != UNUSED {
-                    match bw.arity() {
-                        1 => self.pushl(LL::Int1(*bw, res_reg.into(), conv_regs[0].into())),
-                        2 => self.pushl(LL::Int2(*bw, res_reg.into(), conv_regs[0].into(), conv_regs[1].into())),
-                        a => return err!("only known float functions have arity 1 and 2, but this one has arity {}", a),
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                match bw.arity() {
+                    1 => self.pushl(LL::Int1(*bw, res_reg.into(), conv_regs[0].into())),
+                    2 => self.pushl(LL::Int2(
+                        *bw,
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    )),
+                    a => {
+                        return err!(
+                            "only known float functions have arity 1 and 2, but this one has arity {}",
+                            a
+                        );
                     }
                 }
             }
-            Match => gen_op!(Match, [Str, Match]),
+            // match() sets RSTART and RLENGTH, so it runs even when its result is unused.
+            Match => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                gen_op!(Match, [Str, Match])
+            }
+            MatchArr => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(if conv_tys[2] == Ty::MapStrStr {
+                    LL::MatchArrStr(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                        conv_regs[3].into(),
+                    )
+                } else {
+                    return err!("invalid input types to match: {:?}", &conv_tys[..]);
+                })
+            }
             SubstrIndex => gen_op!(SubstrIndex, [Str, SubstrIndex]),
             SubstrLastIndex => gen_op!(SubstrLastIndex, [Str, SubstrLastIndex]),
             Contains => {
@@ -1451,6 +1830,25 @@ impl<'a, 'b> View<'a, 'b> {
                 self.pushl(LL::RunCmd2(res_reg.into(), conv_regs[0].into()))
             }
             Exit => self.pushl(LL::Exit(conv_regs[0].into())),
+            SetExit => self.pushl(LL::SetExit(conv_regs[0].into(), conv_regs[1].into())),
+            Exiting => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::Exiting(res_reg.into()))
+            }
+            TryScope => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::TryScope(res_reg.into(), conv_regs[0].into()))
+            }
+            TryElse if !conv_tys[1].is_array() && res_ty.is_array() => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::AllocMap(res_ty, res_reg))
+                }
+            }
+            TryElse => self.mov(res_reg, conv_regs[1], res_ty)?,
             ReadErr => {
                 if res_reg != UNUSED {
                     self.pushl(LL::ReadErr(
@@ -1572,13 +1970,22 @@ impl<'a, 'b> View<'a, 'b> {
             }
             Chars => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Chars(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Chars(res_reg.into(), conv_regs[0].into()))
                 }
             }
-            ToInt => self.convert(res_reg, Ty::Int, conv_regs[0], conv_tys[0])?,
+            ToInt => match conv_tys[0] {
+                Ty::Float | Ty::Str => {
+                    if res_reg != UNUSED {
+                        self.convert(res_reg, Ty::Float, conv_regs[0], conv_tys[0])?;
+                        self.pushl(LL::Float1(
+                            builtins::FloatFunc::Trunc,
+                            res_reg.into(),
+                            res_reg.into(),
+                        ));
+                    }
+                }
+                _ => self.convert(res_reg, Ty::Int, conv_regs[0], conv_tys[0])?,
+            },
             HexToInt => {
                 if res_reg != UNUSED {
                     self.pushl(LL::HexStrToInt(res_reg.into(), conv_regs[0].into()))
@@ -1624,6 +2031,22 @@ impl<'a, 'b> View<'a, 'b> {
                     return err!("invalid input types to split: {:?}", &conv_tys[..]);
                 })
             }
+            SplitSeps | PatSplit => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::SplitSeps {
+                    res: res_reg.into(),
+                    to_split: conv_regs[0].into(),
+                    arr_ty: conv_tys[1],
+                    arr: conv_regs[1],
+                    pat: conv_regs[2].into(),
+                    seps_ty: conv_tys[3],
+                    seps: conv_regs[3],
+                    patsplit: *bf == PatSplit,
+                    re: None,
+                })
+            }
             Strlen => {
                 if res_reg != UNUSED {
                     self.pushl(LL::Strlen(res_reg.into(), conv_regs[0].into()))
@@ -1665,8 +2088,14 @@ impl<'a, 'b> View<'a, 'b> {
                 if res_reg == UNUSED {
                     res_reg = self.regs.stats.reg_of_ty(res_ty);
                 }
+                // A map holding strings (e.g. `a[k] = "x"; a[k]++`, or `a[k] = $1; a[k]++`) is
+                // incremented in place, as a number converted back to a string. Its new value is
+                // a string, converted to the numeric result type below.
+                let str_vals = conv_tys[0].is_array()
+                    && conv_tys[0].val()? == Ty::Str
+                    && matches!(res_ty, Ty::Int | Ty::Float);
                 if !conv_tys[0].is_array()
-                    || conv_tys[0].val()? != res_ty
+                    || (conv_tys[0].val()? != res_ty && !str_vals)
                     || conv_tys[0].key()? != conv_tys[1]
                 {
                     return err!(
@@ -1675,20 +2104,32 @@ impl<'a, 'b> View<'a, 'b> {
                         dst_ty
                     );
                 }
-                self.pushl(match conv_tys[2] {
+                let (mut by_reg, mut by_ty) = (conv_regs[2], conv_tys[2]);
+                if str_vals && by_ty == Ty::Int {
+                    // "1.5" + 1 is 2.5: add in floating point rather than truncating the string.
+                    let reg = self.regs.stats.reg_of_ty(Ty::Float);
+                    self.convert(reg, Ty::Float, by_reg, by_ty)?;
+                    (by_reg, by_ty) = (reg, Ty::Float);
+                }
+                let inc_dst = if str_vals {
+                    self.regs.stats.reg_of_ty(Ty::Str)
+                } else {
+                    res_reg
+                };
+                self.pushl(match by_ty {
                     Ty::Int => LL::IncInt {
                         map_ty: conv_tys[0],
                         map: conv_regs[0],
                         key: conv_regs[1],
-                        by: conv_regs[2].into(),
-                        dst: res_reg,
+                        by: by_reg.into(),
+                        dst: inc_dst,
                     },
                     Ty::Float => LL::IncFloat {
                         map_ty: conv_tys[0],
                         map: conv_regs[0],
                         key: conv_regs[1],
-                        by: conv_regs[2].into(),
-                        dst: res_reg,
+                        by: by_reg.into(),
+                        dst: inc_dst,
                     },
                     _ => {
                         return err!(
@@ -1696,7 +2137,10 @@ impl<'a, 'b> View<'a, 'b> {
                             &conv_tys[..]
                         );
                     }
-                })
+                });
+                if str_vals {
+                    self.convert(res_reg, res_ty, inc_dst, Ty::Str)?;
+                }
             }
             Clear => {
                 if conv_tys[0].is_array() {
@@ -1708,12 +2152,50 @@ impl<'a, 'b> View<'a, 'b> {
                     return err!("incorrect parameter types for Clear: {:?}", &conv_tys[..]);
                 }
             }
-            Close => {
-                self.pushl(LL::Close(conv_regs[0].into()));
-                assert_eq!(res_ty, Ty::Str);
+            ToFloat => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::StoreConstStr(res_reg.into(), Default::default()));
+                    self.mov(res_reg, conv_regs[0], Ty::Float)?;
                 }
+            }
+            OfmtStr => {
+                if res_reg != UNUSED {
+                    match conv_tys[0] {
+                        Ty::Float => {
+                            self.pushl(LL::FloatToStrOfmt(res_reg.into(), conv_regs[0].into()))
+                        }
+                        Ty::Int => self.pushl(LL::IntToStr(res_reg.into(), conv_regs[0].into())),
+                        _ => self.mov(res_reg, conv_regs[0], Ty::Str)?,
+                    }
+                }
+            }
+            ExactStr => {
+                if res_reg != UNUSED {
+                    match conv_tys[0] {
+                        Ty::Float => {
+                            self.pushl(LL::FloatToStrExact(res_reg.into(), conv_regs[0].into()))
+                        }
+                        Ty::Int => self.pushl(LL::IntToStr(res_reg.into(), conv_regs[0].into())),
+                        _ => self.mov(res_reg, conv_regs[0], Ty::Str)?,
+                    }
+                }
+            }
+            Strnum => {
+                if res_reg != UNUSED {
+                    self.mov(res_reg, conv_regs[0], Ty::Str)?;
+                    self.frame.strnum_sources.push(res_reg);
+                }
+            }
+            Close => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::Close(res_reg.into(), conv_regs[0].into()));
+            }
+            Fflush => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::Fflush(res_reg.into(), conv_regs[0].into()));
             }
             JoinCSV => {
                 if res_reg != UNUSED {
@@ -1726,18 +2208,12 @@ impl<'a, 'b> View<'a, 'b> {
             }
             Uuid => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Uuid(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Uuid(res_reg.into(), conv_regs[0].into()))
                 }
             }
             SnowFlake => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::SnowFlake(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::SnowFlake(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Ulid => {
@@ -1891,6 +2367,8 @@ impl<'a, 'b> View<'a, 'b> {
                         res_reg.into(),
                         conv_regs[0].into(),
                         conv_regs[1].into(),
+                        conv_regs[2].into(),
+                        conv_regs[3].into(),
                     ))
                 }
             }
@@ -1906,6 +2384,15 @@ impl<'a, 'b> View<'a, 'b> {
             Escape => {
                 if res_reg != UNUSED {
                     self.pushl(LL::Escape(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            Color => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Color(
                         res_reg.into(),
                         conv_regs[0].into(),
                         conv_regs[1].into(),
@@ -1942,26 +2429,24 @@ impl<'a, 'b> View<'a, 'b> {
             }
             Strtonum => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Strtonum(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Strtonum(res_reg.into(), conv_regs[0].into()))
+                }
+            }
+            // The argument may be a strnum; `refine_string_comparisons` clears the flag when the
+            // strnum analysis shows it is not.
+            AwkStrtonum => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::AwkStrtonum(res_reg.into(), conv_regs[0].into(), true))
                 }
             }
             FormatBytes => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::FormatBytes(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::FormatBytes(res_reg.into(), conv_regs[0].into()))
                 }
             }
             ToBytes => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::ToBytes(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::ToBytes(res_reg.into(), conv_regs[0].into()))
                 }
             }
             StartsWith => {
@@ -1991,60 +2476,53 @@ impl<'a, 'b> View<'a, 'b> {
                     ))
                 }
             }
-            Capitalize => {
+            EqIgnoreCase => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Capitalize(
+                    self.pushl(LL::EqIgnoreCase(
                         res_reg.into(),
                         conv_regs[0].into(),
+                        conv_regs[1].into(),
                     ))
+                }
+            }
+            Capitalize => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Capitalize(res_reg.into(), conv_regs[0].into()))
                 }
             }
             UnCapitalize => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::UnCapitalize(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::UnCapitalize(res_reg.into(), conv_regs[0].into()))
                 }
             }
             CamelCase => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::CamelCase(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::CamelCase(res_reg.into(), conv_regs[0].into()))
                 }
             }
             KebabCase => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::KebabCase(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::KebabCase(res_reg.into(), conv_regs[0].into()))
                 }
             }
             SnakeCase => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::SnakeCase(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::SnakeCase(res_reg.into(), conv_regs[0].into()))
                 }
             }
             TitleCase => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::TitleCase(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::TitleCase(res_reg.into(), conv_regs[0].into()))
+                }
+            }
+            PascalCase => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::PascalCase(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Figlet => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Figlet(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Figlet(res_reg.into(), conv_regs[0].into()))
                 }
             }
             PadLeft => {
@@ -2086,17 +2564,32 @@ impl<'a, 'b> View<'a, 'b> {
                     ))
                 }
             }
-            Mask => {
+            Similar => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Mask(
+                    self.pushl(LL::Similar(
                         res_reg.into(),
                         conv_regs[0].into(),
+                        conv_regs[1].into(),
                     ))
+                }
+            }
+            Mask => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Mask(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Repeat => {
                 if res_reg != UNUSED {
                     self.pushl(LL::Repeat(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            Wrap => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Wrap(
                         res_reg.into(),
                         conv_regs[0].into(),
                         conv_regs[1].into(),
@@ -2150,34 +2643,22 @@ impl<'a, 'b> View<'a, 'b> {
             }
             Quote => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Quote(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Quote(res_reg.into(), conv_regs[0].into()))
                 }
             }
             DoubleQuote => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::DoubleQuote(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::DoubleQuote(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Words => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Words(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Words(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Lines => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Lines(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::Lines(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Mktime => {
@@ -2186,31 +2667,98 @@ impl<'a, 'b> View<'a, 'b> {
                         res_reg.into(),
                         conv_regs[0].into(),
                         conv_regs[1].into(),
+                        conv_regs[2].into(),
                     ))
                 }
             }
             Duration => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Duration(
+                    self.pushl(LL::Duration(res_reg.into(), conv_regs[0].into()))
+                }
+            }
+            Strptime => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Strptime(
                         res_reg.into(),
                         conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
                     ))
+                }
+            }
+            UuidExtractTimestamp => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::UuidExtractTimestamp(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            DateAdd => {
+                if res_reg != UNUSED {
+                    self.pushl(if conv_tys[0] == Ty::Str {
+                        LL::DateAddStr(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                            conv_regs[2].into(),
+                        )
+                    } else {
+                        LL::DateAdd(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                            conv_regs[2].into(),
+                        )
+                    })
+                }
+            }
+            DateDiff => {
+                if res_reg != UNUSED {
+                    self.pushl(if conv_tys[1] == Ty::Str {
+                        LL::DateDiffStr(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                            conv_regs[2].into(),
+                        )
+                    } else {
+                        LL::DateDiff(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                            conv_regs[2].into(),
+                        )
+                    })
+                }
+            }
+            DateTrunc => {
+                if res_reg != UNUSED {
+                    self.pushl(if conv_tys[1] == Ty::Str {
+                        LL::DateTruncStr(res_reg.into(), conv_regs[0].into(), conv_regs[1].into())
+                    } else {
+                        LL::DateTrunc(res_reg.into(), conv_regs[0].into(), conv_regs[1].into())
+                    })
+                }
+            }
+            ToIso8601 => {
+                if res_reg != UNUSED {
+                    self.pushl(if conv_tys[0] == Ty::Str {
+                        LL::ToIso8601Str(res_reg.into(), conv_regs[0].into())
+                    } else {
+                        LL::ToIso8601(res_reg.into(), conv_regs[0].into())
+                    })
                 }
             }
             MkBool => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::MkBool(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::MkBool(res_reg.into(), conv_regs[0].into()))
                 }
             }
             MkPassword => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::MkPassword(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                    ))
+                    self.pushl(LL::MkPassword(res_reg.into(), conv_regs[0].into()))
                 }
             }
             Systime => {
@@ -2219,23 +2767,148 @@ impl<'a, 'b> View<'a, 'b> {
                 }
                 self.pushl(LL::Systime(res_reg.into()))
             }
+            SystimeMs => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::SystimeMs(res_reg.into()))
+                }
+            }
+            Pi => return err!("{} should have been replaced by its value", bf),
+            Text(op) => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Text(
+                        *op,
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    ))
+                }
+            }
+            Ord => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Ord(res_reg.into(), conv_regs[0].into()))
+                }
+            }
+            Bar => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Bar(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                        conv_regs[3].into(),
+                    ))
+                }
+            }
             Fend => {
                 if res_reg != UNUSED {
                     self.pushl(LL::Fend(res_reg.into(), conv_regs[0].into()))
                 }
             }
+            Decimal(op) => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Decimal(
+                        *op,
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                        conv_regs[3].into(),
+                    ))
+                }
+            }
+            DecCmp => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::DecCmp(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            // DataFrame functions read and change the tables of the registry: they are always
+            // called, even when the result is unused (`df_append(d, $1)`).
+            Df(op) => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                let args = conv_regs.iter().map(|r| (*r).into()).collect();
+                if op.returns_int() {
+                    self.pushl(LL::DfInt(*op, res_reg.into(), args))
+                } else {
+                    self.pushl(LL::DfStr(*op, res_reg.into(), args))
+                }
+            }
+            DfColumns => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::DfColumns(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                ))
+            }
+            DfCol | DfRow => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(if *bf == DfCol {
+                    LL::DfCol(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    )
+                } else {
+                    LL::DfRow(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    )
+                })
+            }
+            DfToMap => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::DfToMap(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                    conv_regs[3].into(),
+                ))
+            }
+            DfFromArray => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::DfFromArray(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                ))
+            }
             Eval => {
                 if res_reg != UNUSED {
                     match conv_tys[1] {
-                        Ty::MapStrInt => {
-                            self.pushl(LL::MapStrIntEval(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        Ty::MapStrFloat => {
-                            self.pushl(LL::MapStrFloatEval(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        Ty::MapStrStr => {
-                            self.pushl(LL::MapStrStrEval(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
+                        Ty::MapStrInt => self.pushl(LL::MapStrIntEval(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
+                        Ty::MapStrFloat => self.pushl(LL::MapStrFloatEval(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
+                        Ty::MapStrStr => self.pushl(LL::MapStrStrEval(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
                         Ty::Int | Ty::Null => {
                             self.pushl(LL::Eval(res_reg.into(), conv_regs[0].into()))
                         }
@@ -2244,7 +2917,7 @@ impl<'a, 'b> View<'a, 'b> {
                                 "eval only support MapStrInt, MapStrFloat, MapStrStr called with malformed types: {:?} => {:?}",
                                 &conv_tys[..],
                                 dst_ty
-                             );
+                            );
                         }
                     }
                 }
@@ -2256,8 +2929,22 @@ impl<'a, 'b> View<'a, 'b> {
             }
             Pairs => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Pairs(res_reg.into(), conv_regs[0].into(),
-                                         conv_regs[1].into(), conv_regs[2].into()))
+                    self.pushl(LL::Pairs(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    ))
+                }
+            }
+            Grok => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::Grok(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    ))
                 }
             }
             Record => {
@@ -2317,7 +3004,12 @@ impl<'a, 'b> View<'a, 'b> {
             }
             Rgb2Hex => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Rgb2Hex(res_reg.into(), conv_regs[0].into(),conv_regs[1].into(),conv_regs[2].into()))
+                    self.pushl(LL::Rgb2Hex(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    ))
                 }
             }
             Variant => {
@@ -2331,102 +3023,162 @@ impl<'a, 'b> View<'a, 'b> {
                 }
             }
             HttpGet => {
-                if res_reg != UNUSED {
-                    self.pushl(LL::HttpGet(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                // a request is sent even when the result is unused
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
                 }
+                self.pushl(LL::HttpGet(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                ))
             }
             HttpPost => {
-                if res_reg != UNUSED {
-                    self.pushl(LL::HttpPost(res_reg.into(), conv_regs[0].into(), conv_regs[1].into(), conv_regs[2].into()))
+                // a request is sent even when the result is unused
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
                 }
+                self.pushl(LL::HttpPost(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
-            SendMail => {
-                self.pushl(LL::SendMail(conv_regs[0].into(), conv_regs[1].into(),
-                                     conv_regs[2].into(), conv_regs[3].into()))
-            }
-            SmtpSend => {
-                self.pushl(LL::SmtpSend(conv_regs[0].into(), conv_regs[1].into(),
-                                        conv_regs[2].into(), conv_regs[3].into(), conv_regs[4].into()))
-            }
+            SendMail => self.pushl(LL::SendMail(
+                conv_regs[0].into(),
+                conv_regs[1].into(),
+                conv_regs[2].into(),
+                conv_regs[3].into(),
+                conv_regs[4].into(),
+            )),
             S3Get => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::S3Get(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::S3Get(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             S3Put => {
-                if res_reg != UNUSED {
-                    self.pushl(LL::S3Put(res_reg.into(), conv_regs[0].into(), conv_regs[1].into(), conv_regs[2].into()))
+                // a request is sent even when the result is unused
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
                 }
+                self.pushl(LL::S3Put(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             KvGet => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::KvGet(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::KvGet(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
-            KvPut => {
-                self.pushl(LL::KvPut(conv_regs[0].into(), conv_regs[1].into(), conv_regs[2].into()))
-            }
-            KvDelete => {
-                self.pushl(LL::KvDelete(conv_regs[0].into(), conv_regs[1].into()))
-            }
-            KvClear => {
-                self.pushl(LL::KvClear(conv_regs[0].into()))
-            }
+            KvPut => self.pushl(LL::KvPut(
+                conv_regs[0].into(),
+                conv_regs[1].into(),
+                conv_regs[2].into(),
+            )),
+            KvDelete => self.pushl(LL::KvDelete(conv_regs[0].into(), conv_regs[1].into())),
+            KvClear => self.pushl(LL::KvClear(conv_regs[0].into())),
             ReadAll => {
                 if res_reg != UNUSED {
                     self.pushl(LL::ReadAll(res_reg.into(), conv_regs[0].into()))
                 }
             }
-            WriteAll => {
-                self.pushl(LL::WriteAll(conv_regs[0].into(), conv_regs[1].into()))
-            }
+            WriteAll => self.pushl(LL::WriteAll(conv_regs[0].into(), conv_regs[1].into())),
             ReadConfig => {
                 if res_reg != UNUSED {
                     self.pushl(LL::ReadConfig(res_reg.into(), conv_regs[0].into()))
                 }
             }
-            LogDebug => {
-                self.pushl(LL::LogDebug(conv_regs[0].into()))
-            }
-            LogInfo => {
-                self.pushl(LL::LogInfo(conv_regs[0].into()))
-            }
-            LogWarn => {
-                self.pushl(LL::LogWarn(conv_regs[0].into()))
-            }
-            LogError => {
-                self.pushl(LL::LogError(conv_regs[0].into()))
-            }
+            LogDebug => self.pushl(LL::LogDebug(conv_regs[0].into())),
+            LogInfo => self.pushl(LL::LogInfo(conv_regs[0].into())),
+            LogWarn => self.pushl(LL::LogWarn(conv_regs[0].into())),
+            LogError => self.pushl(LL::LogError(conv_regs[0].into())),
             SqliteQuery => {
-                self.pushl(LL::SqliteQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::SqliteQuery(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             SqliteExecute => {
-                self.pushl(LL::SqliteExecute(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-            }
-            LibsqlQuery => {
-                self.pushl(LL::LibsqlQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-            }
-            LibsqlExecute => {
-                self.pushl(LL::LibsqlExecute(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::SqliteExecute(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             MysqlQuery => {
-                self.pushl(LL::MysqlQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::MysqlQuery(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             MysqlExecute => {
-                self.pushl(LL::MysqlExecute(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::MysqlExecute(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             PgQuery => {
-                self.pushl(LL::PgQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::PgQuery(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             PgExecute => {
-                self.pushl(LL::PgExecute(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::PgExecute(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
-            Publish => {
-                self.pushl(LL::Publish(conv_regs[0].into(), conv_regs[1].into()))
-            }
+            Publish => self.pushl(LL::Publish(conv_regs[0].into(), conv_regs[1].into())),
             FromJson => {
                 if res_reg != UNUSED {
                     self.pushl(LL::FromJson(res_reg.into(), conv_regs[0].into()))
+                }
+            }
+            JsonFlatten => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::JsonFlatten(res_reg.into(), conv_regs[0].into()))
                 }
             }
             ToJson => {
@@ -2450,97 +3202,132 @@ impl<'a, 'b> View<'a, 'b> {
                         Ty::MapStrStr => {
                             self.pushl(LL::MapStrStrToJson(res_reg.into(), conv_regs[0].into()))
                         }
-                        Ty::Str => {
-                            self.pushl(LL::StrToJson(res_reg.into(), conv_regs[0].into()))
-                        }
-                        Ty::Int => {
-                            self.pushl(LL::IntToJson(res_reg.into(), conv_regs[0].into()))
-                        }
+                        Ty::Str => self.pushl(LL::StrToJson(res_reg.into(), conv_regs[0].into())),
+                        Ty::Int => self.pushl(LL::IntToJson(res_reg.into(), conv_regs[0].into())),
                         Ty::Float => {
                             self.pushl(LL::FloatToJson(res_reg.into(), conv_regs[0].into()))
                         }
-                        Ty::Null => {
-                            self.pushl(LL::NullToJson(res_reg.into()))
-                        }
+                        Ty::Null => self.pushl(LL::NullToJson(res_reg.into())),
                         _ => {
                             return err!(
                                 "ToJson only support strstrMap, intStrMap, Str, Int, Float called with malformed types: {:?} => {:?}",
                                 &conv_tys[..],
                                 dst_ty
-                             );
+                            );
                         }
                     }
                 }
             }
             JsonValue => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::JsonValue(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::JsonValue(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             JsonQuery => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::JsonQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::JsonQuery(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            JsonHas => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::JsonHas(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            JsonGet => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::JsonGet(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
+                }
+            }
+            JsonSet => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::JsonSet(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                        conv_regs[2].into(),
+                    ))
+                }
+            }
+            JsonDel => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::JsonDel(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             HtmlValue => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::HtmlValue(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::HtmlValue(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             HtmlQuery => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::HtmlQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::HtmlQuery(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             XmlValue => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::XmlValue(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::XmlValue(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             XmlQuery => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::XmlQuery(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::XmlQuery(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             VarDump => {
                 if res_reg != UNUSED {
                     match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::DumpMapIntInt(conv_regs[0].into()))
-                        }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::DumpMapIntFloat(conv_regs[0].into()))
-                        }
-                        Ty::MapIntStr => {
-                            self.pushl(LL::DumpMapIntStr(conv_regs[0].into()))
-                        }
-                        Ty::MapStrInt => {
-                            self.pushl(LL::DumpMapStrInt(conv_regs[0].into()))
-                        }
-                        Ty::MapStrFloat => {
-                            self.pushl(LL::DumpMapStrFloat(conv_regs[0].into()))
-                        }
-                        Ty::MapStrStr => {
-                            self.pushl(LL::DumpMapStrStr(conv_regs[0].into()))
-                        }
-                        Ty::Str => {
-                            self.pushl(LL::DumpStr(conv_regs[0].into()))
-                        }
-                        Ty::Int => {
-                            self.pushl(LL::DumpInt(conv_regs[0].into()))
-                        }
-                        Ty::Float => {
-                            self.pushl(LL::DumpFloat(conv_regs[0].into()))
-                        }
-                        Ty::Null => {
-                            self.pushl(LL::DumpNull())
-                        }
+                        Ty::MapIntInt => self.pushl(LL::DumpMapIntInt(conv_regs[0].into())),
+                        Ty::MapIntFloat => self.pushl(LL::DumpMapIntFloat(conv_regs[0].into())),
+                        Ty::MapIntStr => self.pushl(LL::DumpMapIntStr(conv_regs[0].into())),
+                        Ty::MapStrInt => self.pushl(LL::DumpMapStrInt(conv_regs[0].into())),
+                        Ty::MapStrFloat => self.pushl(LL::DumpMapStrFloat(conv_regs[0].into())),
+                        Ty::MapStrStr => self.pushl(LL::DumpMapStrStr(conv_regs[0].into())),
+                        Ty::Str => self.pushl(LL::DumpStr(conv_regs[0].into())),
+                        Ty::Int => self.pushl(LL::DumpInt(conv_regs[0].into())),
+                        Ty::Float => self.pushl(LL::DumpFloat(conv_regs[0].into())),
+                        Ty::Null => self.pushl(LL::DumpNull()),
                         _ => {
                             return err!(
                                 "VarDump only support strstrMap, intStrMap, Str, Int, Float called with malformed types: {:?} => {:?}",
                                 &conv_tys[..],
                                 dst_ty
-                             );
+                            );
                         }
                     }
                 }
@@ -2564,79 +3351,190 @@ impl<'a, 'b> View<'a, 'b> {
                         }
                         _ => {
                             return err!(
-                                "ToCSV only support intIntMap, intFloatMap, intStrMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
+                                "to_csv: argument 1 must be an array with integer keys, got {:?}",
+                                conv_tys[0]
+                            );
                         }
                     }
                 }
             }
             Asort => {
+                // Sorting has side effects even when the result is not used.
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                if !(conv_tys[0].is_array() && conv_tys[1].is_array()) {
+                    return err!("invalid input types to asort: {:?}", &conv_tys[..]);
+                }
+                self.pushl(LL::Asort {
+                    res: res_reg.into(),
+                    src_ty: conv_tys[0],
+                    src: conv_regs[0],
+                    dst_ty: conv_tys[1],
+                    dst: conv_regs[1],
+                    strnum: true,
+                    how: conv_regs[2].into(),
+                })
+            }
+            Asorti => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                if !(conv_tys[0].is_array() && matches!(conv_tys[1], Ty::MapIntStr | Ty::MapStrStr))
+                {
+                    return err!("invalid input types to asorti: {:?}", &conv_tys[..]);
+                }
+                self.pushl(LL::Asorti {
+                    res: res_reg.into(),
+                    src_ty: conv_tys[0],
+                    src: conv_regs[0],
+                    dst_ty: conv_tys[1],
+                    dst: conv_regs[1],
+                    how: conv_regs[2].into(),
+                })
+            }
+            ArrayMedian | ArrayQuantile | ArrayVar | ArrayStddev | ArrayMode => {
+                return err!("{} should have been lowered to ArrayStat", bf);
+            }
+            SmtpSend => {
+                return err!("{} should have been lowered to send_mail", bf);
+            }
+            ArrayStat => {
                 if res_reg != UNUSED {
-                    match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::MapIntIntAsort(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::MapIntFloatAsort(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        Ty::MapIntStr => {
-                            self.pushl(LL::MapIntStrAsort(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        _ => {
-                            return err!(
-                                "asort only support IntMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
-                        }
-                    }
+                    self.pushl(LL::ArrayStat {
+                        res: res_reg.into(),
+                        map_ty: conv_tys[0],
+                        map: conv_regs[0],
+                        kind: conv_regs[1].into(),
+                        q: conv_regs[2].into(),
+                    })
                 }
             }
-            BloomFilterInsert => {
+            ArrayCountDistinct => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::BloomFilterInsert(conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::ArrayCountDistinct {
+                        res: res_reg.into(),
+                        map_ty: conv_tys[0],
+                        map: conv_regs[0],
+                    })
                 }
             }
+            // dir is 1 for the largest value, -1 for the smallest.
+            ArrayArgMax | ArrayArgMin => {
+                if res_reg != UNUSED {
+                    let dir = self.regs.stats.reg_of_ty(Ty::Int);
+                    let d = if *bf == ArrayArgMax { 1 } else { -1 };
+                    self.pushl(LL::StoreConstInt(dir.into(), d));
+                    self.pushl(LL::ArrayArg {
+                        res: res_reg.into(),
+                        map_ty: conv_tys[0],
+                        map: conv_regs[0],
+                        dir: dir.into(),
+                    })
+                }
+            }
+            ArrayTop => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::ArrayTop {
+                        res: res_reg.into(),
+                        map_ty: conv_tys[0],
+                        map: conv_regs[0],
+                        k: conv_regs[1].into(),
+                    })
+                }
+            }
+            BloomFilterInsert => self.pushl(LL::BloomFilterInsert(
+                conv_regs[0].into(),
+                conv_regs[1].into(),
+            )),
             BloomFilterContains => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::BloomFilterContains(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::BloomFilterContains(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
             BloomFilterContainsWithInsert => {
-                if res_reg != UNUSED {
-                    self.pushl(LL::BloomFilterContainsWithInsert(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                // it inserts the item even when the result is unused
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
                 }
+                self.pushl(LL::BloomFilterContainsWithInsert(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                ))
+            }
+            Jev => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::Jev(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
+            }
+            JevProb => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::JevProb(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                ))
+            }
+            JevChoice => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::JevChoice(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
+            }
+            JevScore => {
+                if res_reg == UNUSED {
+                    res_reg = self.regs.stats.reg_of_ty(res_ty);
+                }
+                self.pushl(LL::JevScore(
+                    res_reg.into(),
+                    conv_regs[0].into(),
+                    conv_regs[1].into(),
+                    conv_regs[2].into(),
+                ))
             }
             Fake => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Fake(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
+                    self.pushl(LL::Fake(
+                        res_reg.into(),
+                        conv_regs[0].into(),
+                        conv_regs[1].into(),
+                    ))
                 }
             }
-            TypeOfVariable => {
+            TypeOfVariable | TypeOfUntyped => {
                 if res_reg != UNUSED {
                     match conv_tys[0] {
-                        MapIntInt | MapIntFloat | MapIntStr | MapStrInt | MapStrFloat | MapStrStr => {
-                            self.pushl(LL::TypeOfArray(
-                                res_reg.into(),
-                            ))
-                        }
-                        Ty::Int | Ty::Float => {
-                            self.pushl(LL::TypeOfNumber(
-                                res_reg.into(),
-                            ))
-                        }
+                        MapIntInt | MapIntFloat | MapIntStr | MapStrInt | MapStrFloat
+                        | MapStrStr => self.pushl(LL::TypeOfArray(res_reg.into())),
+                        Ty::Int | Ty::Float => self.pushl(LL::TypeOfNumber(res_reg.into())),
                         Ty::Str => {
-                            self.pushl(LL::TypeOfString(
-                                res_reg.into(),
-                            ))
+                            // "strnum" or "string"; `refine_string_comparisons` clears the
+                            // flag when the argument cannot be a strnum.
+                            self.pushl(LL::TypeOfString(res_reg.into(), conv_regs[0].into(), true))
                         }
-                        _ => {
-                            self.pushl(LL::TypeOfUnassigned(
-                                res_reg.into(),
-                            ))
-                        }
+                        _ if *bf == TypeOfUntyped => self.pushl(LL::StoreConstStr(
+                            res_reg.into(),
+                            Str::from("untyped").into(),
+                        )),
+                        _ => self.pushl(LL::TypeOfUnassigned(res_reg.into())),
                     };
                 }
             }
@@ -2644,190 +3542,145 @@ impl<'a, 'b> View<'a, 'b> {
                 if res_reg != UNUSED {
                     let is_array = conv_tys[0].is_array();
                     if is_array {
-                        self.pushl(LL::IsArrayTrue(
-                            res_reg.into(),
-                        ))
+                        self.pushl(LL::IsArrayTrue(res_reg.into()))
                     } else {
-                        self.pushl(LL::IsArrayFalse(
-                            res_reg.into(),
-                        ))
+                        self.pushl(LL::IsArrayFalse(res_reg.into()))
                     }
                 }
             }
             IsInt => {
                 if res_reg != UNUSED {
                     match conv_tys[0] {
-                        Ty::Int => {
-                            self.pushl(LL::IsIntTrue(
-                                res_reg.into(),
-                            ))
-                        }
-                        Ty::Str => {
-                            self.pushl(LL::IsStrInt(
-                                res_reg.into(),
-                                conv_regs[0].into(),
-                            ))
-                        }
-                        _ => {
-                            self.pushl(LL::IsIntFalse(
-                                res_reg.into(),
-                            ))
-                        }
+                        Ty::Int => self.pushl(LL::IsIntTrue(res_reg.into())),
+                        Ty::Str => self.pushl(LL::IsStrInt(res_reg.into(), conv_regs[0].into())),
+                        _ => self.pushl(LL::IsIntFalse(res_reg.into())),
                     };
                 }
             }
             IsNum => {
                 if res_reg != UNUSED {
                     match conv_tys[0] {
-                        Ty::Int | Ty::Float => {
-                            self.pushl(LL::IsNumTrue(
-                                res_reg.into(),
-                            ))
-                        }
-                        Ty::Str => {
-                            self.pushl(LL::IsStrNum(
-                                res_reg.into(),
-                                conv_regs[0].into(),
-                            ))
-                        }
-                        _ => {
-                            self.pushl(LL::IsNumFalse(
-                                res_reg.into(),
-                            ))
-                        }
+                        Ty::Int | Ty::Float => self.pushl(LL::IsNumTrue(res_reg.into())),
+                        Ty::Str => self.pushl(LL::IsStrNum(res_reg.into(), conv_regs[0].into())),
+                        _ => self.pushl(LL::IsNumFalse(res_reg.into())),
                     };
                 }
             }
             IsFormat => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::IsFormat(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                }
-            }
-            Uniq => {
-                if res_reg != UNUSED {
-                    self.pushl(LL::Uniq(
+                    self.pushl(LL::IsFormat(
                         res_reg.into(),
                         conv_regs[0].into(),
                         conv_regs[1].into(),
                     ))
                 }
             }
-            ArrayMax => {
+            IsNull => {
                 if res_reg != UNUSED {
+                    self.pushl(LL::IsNull(res_reg.into(), conv_regs[0].into()))
+                }
+            }
+            Uniq => {
+                if res_reg != UNUSED {
+                    let (dst, src, how) = (res_reg, conv_regs[0], conv_regs[1].into());
                     match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::MapIntIntMax(res_reg.into(), conv_regs[0].into()))
-                        }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::MapIntFloatMax(res_reg.into(), conv_regs[0].into()))
-                        }
+                        Ty::MapIntInt => self.pushl(LL::UniqInt(dst.into(), src.into(), how)),
+                        Ty::MapIntFloat => self.pushl(LL::UniqFloat(dst.into(), src.into(), how)),
+                        Ty::MapIntStr => self.pushl(LL::Uniq(dst.into(), src.into(), how)),
                         _ => {
                             return err!(
-                                "_max only support IntIntMap/IntFloatMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
+                                "uniq: argument 1 must be an array with integer keys, got {:?}",
+                                conv_tys[0]
+                            );
                         }
                     }
                 }
             }
-            ArrayMin => {
+            ArrayMax | ArrayMin | ArraySum | ArrayMean => {
                 if res_reg != UNUSED {
-                    match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::MapIntIntMin(res_reg.into(), conv_regs[0].into()))
+                    let (res, map) = (res_reg, conv_regs[0]);
+                    match (bf, conv_tys[0]) {
+                        (ArrayMax, Ty::MapIntInt) => {
+                            self.pushl(LL::MapIntIntMax(res.into(), map.into()))
                         }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::MapIntFloatMin(res_reg.into(), conv_regs[0].into()))
+                        (ArrayMax, Ty::MapIntFloat) => {
+                            self.pushl(LL::MapIntFloatMax(res.into(), map.into()))
                         }
-                        _ => {
-                            return err!(
-                                "_min only support IntIntMap/IntFloatMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
+                        (ArrayMin, Ty::MapIntInt) => {
+                            self.pushl(LL::MapIntIntMin(res.into(), map.into()))
                         }
-                    }
-                }
-            }
-            ArraySum => {
-                if res_reg != UNUSED {
-                    match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::MapIntIntSum(res_reg.into(), conv_regs[0].into()))
+                        (ArrayMin, Ty::MapIntFloat) => {
+                            self.pushl(LL::MapIntFloatMin(res.into(), map.into()))
                         }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::MapIntFloatSum(res_reg.into(), conv_regs[0].into()))
+                        (ArraySum, Ty::MapIntInt) => {
+                            self.pushl(LL::MapIntIntSum(res.into(), map.into()))
                         }
-                        _ => {
-                            return err!(
-                                "_sum only support IntIntMap/IntFloatMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
+                        (ArraySum, Ty::MapIntFloat) => {
+                            self.pushl(LL::MapIntFloatSum(res.into(), map.into()))
                         }
-                    }
-                }
-            }
-            ArrayMean => {
-                if res_reg != UNUSED {
-                    match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::MapIntIntMean(res_reg.into(), conv_regs[0].into()))
+                        (ArrayMean, Ty::MapIntFloat) => {
+                            self.pushl(LL::MapIntFloatMean(res.into(), map.into()))
                         }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::MapIntFloatMean(res_reg.into(), conv_regs[0].into()))
+                        // Every other array: convert the values to numbers, see runtime::array_stats.
+                        (_, map_ty) if map_ty.is_array() => {
+                            use crate::runtime::array_stats::*;
+                            let kind = match bf {
+                                ArrayMax => STAT_MAX,
+                                ArrayMin => STAT_MIN,
+                                ArraySum => STAT_SUM,
+                                _ => STAT_MEAN,
+                            };
+                            let kind_reg = self.regs.stats.new_reg(Ty::Int, RegStatus::Local);
+                            self.pushl(LL::StoreConstInt(kind_reg.into(), kind));
+                            let q_reg = self.regs.stats.new_reg(Ty::Float, RegStatus::Local);
+                            self.pushl(LL::StoreConstFloat(q_reg.into(), 0.0));
+                            self.pushl(LL::ArrayStat {
+                                res: res.into(),
+                                map_ty,
+                                map,
+                                kind: kind_reg.into(),
+                                q: q_reg.into(),
+                            })
                         }
-                        _ => {
-                            return err!(
-                                "_mean only support IntIntMap/IntFloatMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
-                        }
+                        (_, ty) => return err!("{} expects an array of numbers, got {:?}", bf, ty),
                     }
                 }
             }
             IntMapJoin => {
                 if res_reg != UNUSED {
                     match conv_tys[0] {
-                        Ty::MapIntInt => {
-                            self.pushl(LL::MapIntIntJoin(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        Ty::MapIntFloat => {
-                            self.pushl(LL::MapIntFloatJoin(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
-                        Ty::MapIntStr => {
-                            self.pushl(LL::MapIntStrJoin(res_reg.into(), conv_regs[0].into(), conv_regs[1].into()))
-                        }
+                        Ty::MapIntInt => self.pushl(LL::MapIntIntJoin(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
+                        Ty::MapIntFloat => self.pushl(LL::MapIntFloatJoin(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
+                        Ty::MapIntStr => self.pushl(LL::MapIntStrJoin(
+                            res_reg.into(),
+                            conv_regs[0].into(),
+                            conv_regs[1].into(),
+                        )),
                         _ => {
                             return err!(
-                                "_join only support IntMap called with malformed types: {:?} => {:?}",
-                                &conv_tys[..],
-                                dst_ty
-                             );
+                                "_join: argument 1 must be an array with integer keys, got {:?}",
+                                conv_tys[0]
+                            );
                         }
                     }
                 }
             }
-            Min => {
+            Min | Max => {
                 if res_reg != UNUSED {
-                    self.pushl(LL::Min(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                        conv_regs[1].into(),
-                        conv_regs[2].into(),
-                    ))
-                }
-            }
-            Max => {
-                if res_reg != UNUSED {
-                    self.pushl(LL::Max(
-                        res_reg.into(),
-                        conv_regs[0].into(),
-                        conv_regs[1].into(),
-                        conv_regs[2].into(),
-                    ))
+                    let args = conv_regs.iter().map(|r| (*r).into()).collect();
+                    self.pushl(if *bf == Min {
+                        LL::Min(res_reg.into(), args)
+                    } else {
+                        LL::Max(res_reg.into(), args)
+                    })
                 }
             }
             Seq => {
@@ -2847,6 +3700,16 @@ impl<'a, 'b> View<'a, 'b> {
                         conv_regs[0].into(),
                         conv_regs[1].into(),
                     ))
+                }
+            }
+            RecordCSV => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::RecordCSV(res_reg.into()))
+                }
+            }
+            RecordTSV => {
+                if res_reg != UNUSED {
+                    self.pushl(LL::RecordTSV(res_reg.into()))
                 }
             }
             JoinCols => {
@@ -2907,11 +3770,14 @@ impl<'a, 'b> View<'a, 'b> {
                 for a in args {
                     arg_regs.push(self.get_reg(a)?);
                 }
+                // String arguments may be strnums until refined by the strnum analysis.
+                let strnum: Vec<bool> = arg_regs.iter().map(|(_, ty)| *ty == Ty::Str).collect();
                 if let Ty::Str = dst_ty {
                     self.pushl(Sprintf {
                         dst: dst_reg.into(),
                         fmt: fmt_reg.into(),
                         args: arg_regs,
+                        strnum,
                     });
                 } else {
                     let reg = self.regs.stats.reg_of_ty(Ty::Str);
@@ -2919,6 +3785,7 @@ impl<'a, 'b> View<'a, 'b> {
                         dst: reg.into(),
                         fmt: fmt_reg.into(),
                         args: arg_regs,
+                        strnum,
                     });
                     self.convert(dst_reg, dst_ty, reg, Ty::Str)?;
                 }
@@ -3084,6 +3951,18 @@ impl<'a, 'b> View<'a, 'b> {
                 let (dst_reg, dst_ty) = self.reg_of_ident(id);
                 self.expr(dst_reg, dst_ty, pe)?;
             }
+            PrimStmt::SetBuiltin(builtins::Variable::IGNORECASE, pe) => {
+                // IGNORECASE is on when the value is true as in `if (x)`, so "yes" and 0.5 turn
+                // it on as in gawk (converting them to an integer would give 0). The value is
+                // stored as 0 or 1.
+                let s = self.regs.stats.reg_of_ty(Ty::Str);
+                self.expr(s, Ty::Str, pe)?;
+                let not = self.regs.stats.reg_of_ty(Ty::Int);
+                self.pushl(LL::NotStr(not.into(), s.into(), true));
+                let on = self.regs.stats.reg_of_ty(Ty::Int);
+                self.pushl(LL::Not(on.into(), not.into()));
+                self.pushl(LL::StoreVarInt(builtins::Variable::IGNORECASE, on.into()));
+            }
             PrimStmt::SetBuiltin(v, pe) => {
                 let ty = Ty::from(*v);
                 let reg = self.regs.stats.reg_of_ty(ty);
@@ -3109,6 +3988,13 @@ impl<'a, 'b> View<'a, 'b> {
                 let mut arg_regs = Vec::with_capacity(args.len());
                 for a in args {
                     let (a_reg, a_ty) = self.get_reg(a)?;
+                    if a_ty == Ty::Float {
+                        // print formats numbers with OFMT (other conversions use CONVFMT).
+                        let s_reg = self.regs.stats.reg_of_ty(Ty::Str);
+                        self.pushl(LL::FloatToStrOfmt(s_reg.into(), a_reg.into()));
+                        arg_regs.push(s_reg.into());
+                        continue;
+                    }
                     arg_regs.push(self.ensure_ty(a_reg, a_ty, Ty::Str)?.into());
                 }
                 let out_reg = if let Some((out, append)) = out {
@@ -3134,6 +4020,8 @@ impl<'a, 'b> View<'a, 'b> {
                 for a in args {
                     arg_regs.push(self.get_reg(a)?);
                 }
+                // String arguments may be strnums until refined by the strnum analysis.
+                let strnum: Vec<bool> = arg_regs.iter().map(|(_, ty)| *ty == Ty::Str).collect();
                 let out_reg = if let Some((out, append)) = out {
                     let (mut out_reg, out_ty) = self.get_reg(out)?;
                     out_reg = self.ensure_ty(out_reg, out_ty, Ty::Str)?;
@@ -3145,8 +4033,10 @@ impl<'a, 'b> View<'a, 'b> {
                     output: out_reg,
                     fmt: fmt_reg.into(),
                     args: arg_regs,
+                    strnum,
                 });
             }
+            PrimStmt::Loc(loc) => self.pushr(HighLevel::Loc(crate::parsing::site_of(*loc))),
             PrimStmt::IterDrop(v) => {
                 let (reg, ty) = self.get_reg(v)?;
                 self.pushr(HighLevel::DropIter(reg, ty))
@@ -3161,30 +4051,32 @@ impl<'a, 'b> View<'a, 'b> {
 /// This works as a special case for regex constant folding, where we can compile matches into
 /// simple "startswith" calls. This sort of trick is still only used in a few places.
 fn extract_anchored_literal(text: &str) -> Option<Arc<[u8]>> {
-    use regex_syntax::ast::{parse, AssertionKind, Ast};
+    use regex_syntax::ast::{AssertionKind, Ast, parse};
     // We should only call extract_anchored_literal
     let re_ast = parse::Parser::new().parse(text).unwrap();
     if let Ast::Concat(concat) = &re_ast {
         let asts = &concat.asts;
         if asts.len() >= 2 {
-            let first_item = asts.get(0).unwrap();
-            if let Ast::Assertion(assertion) = first_item {
-                if assertion.kind == AssertionKind::StartLine {
+            let first_item = asts.first().unwrap();
+            if let Ast::Assertion(assertion) = first_item
+                && assertion.kind == AssertionKind::StartLine {
+                    // The pattern is "starts with a literal" only if everything after the `^`
+                    // is a literal character (anything else, e.g. `$`, a class or a
+                    // repetition, needs the regex).
                     let mut bs = Vec::new();
                     for ast in &asts[1..] {
-                        if let Ast::Literal(l) = ast {
-                            if let Some(b) = l.byte() {
-                                bs.push(b);
-                                continue;
+                        match ast {
+                            // Literals are code points (Unicode mode is on); byte escapes of
+                            // non-ASCII values are `(?-u:\xE9)` groups and need the regex.
+                            Ast::Literal(l) => {
+                                let mut buf = [0u8; 4];
+                                bs.extend_from_slice(l.c.encode_utf8(&mut buf).as_bytes());
                             }
-                            let cur = bs.len();
-                            bs.resize(cur + l.c.len_utf8(), 0);
-                            l.c.encode_utf8(&mut bs[cur..]);
-                            return Some(bs.into());
+                            _ => return None,
                         }
                     }
+                    return Some(bs.into());
                 }
-            }
         }
     }
     None

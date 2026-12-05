@@ -1,275 +1,430 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use lazy_static::lazy_static;
+use crate::runtime::conn_pool::{ConnPool, ConnSlots};
+use crate::runtime::stdlib_warning;
+use std::sync::LazyLock;
+
+/// Errors of the kv functions are reported as warnings: kv_get then returns an empty string.
+type KvResult<T> = std::result::Result<T, String>;
+
+fn report<T: Default>(func: &str, res: KvResult<T>) -> T {
+    res.unwrap_or_else(|msg| {
+        stdlib_warning(func, msg);
+        T::default()
+    })
+}
 
 pub(crate) fn kv_get(namespace: &str, key: &str) -> String {
-    if is_redis_url(namespace) {
-        redis_kv::kv_get(namespace, key)
-    } else if is_nats_url(namespace) {
-        nats_kv::kv_get(namespace, key)
-    } else {
-        sqlite_kv::kv_get(namespace, key)
-    }
+    report(
+        "kv_get",
+        if is_redis_url(namespace) {
+            redis_kv::kv_get(namespace, key)
+        } else if is_nats_url(namespace) {
+            nats_kv::kv_get(namespace, key)
+        } else if let Some(err) = unknown_scheme(namespace) {
+            Err(err)
+        } else {
+            sqlite_kv::kv_get(namespace, key)
+        },
+    )
 }
 
 pub(crate) fn kv_put(namespace: &str, key: &str, value: &str) {
-    if is_redis_url(namespace) {
-        redis_kv::kv_put(namespace, key, value)
-    } else if is_nats_url(namespace) {
-        nats_kv::kv_put(namespace, key, value)
-    } else {
-        sqlite_kv::kv_put(namespace, key, value)
-    }
+    report(
+        "kv_put",
+        if is_redis_url(namespace) {
+            redis_kv::kv_put(namespace, key, value)
+        } else if is_nats_url(namespace) {
+            nats_kv::kv_put(namespace, key, value)
+        } else if let Some(err) = unknown_scheme(namespace) {
+            Err(err)
+        } else {
+            sqlite_kv::kv_put(namespace, key, value)
+        },
+    )
 }
 
 pub(crate) fn kv_delete(namespace: &str, key: &str) {
-    if is_redis_url(namespace) {
-        redis_kv::kv_delete(namespace, key)
-    } else if is_nats_url(namespace) {
-        nats_kv::kv_delete(namespace, key)
-    } else {
-        sqlite_kv::kv_delete(namespace, key)
-    }
+    report(
+        "kv_delete",
+        if is_redis_url(namespace) {
+            redis_kv::kv_delete(namespace, key)
+        } else if is_nats_url(namespace) {
+            nats_kv::kv_delete(namespace, key)
+        } else if let Some(err) = unknown_scheme(namespace) {
+            Err(err)
+        } else {
+            sqlite_kv::kv_delete(namespace, key)
+        },
+    )
 }
 
 pub(crate) fn kv_clear(namespace: &str) {
-    if is_redis_url(namespace) {
-        redis_kv::kv_clear(namespace)
-    } else if is_nats_url(namespace) {
-        nats_kv::kv_clear(namespace)
-    } else {
-        sqlite_kv::kv_clear(namespace)
-    }
+    report(
+        "kv_clear",
+        if is_redis_url(namespace) {
+            redis_kv::kv_clear(namespace)
+        } else if is_nats_url(namespace) {
+            nats_kv::kv_clear(namespace)
+        } else if let Some(err) = unknown_scheme(namespace) {
+            Err(err)
+        } else {
+            sqlite_kv::kv_clear(namespace)
+        },
+    )
 }
 
-lazy_static! {
-    static ref SQLITE_CONNECTIONS: Arc<Mutex<HashMap<String, rusqlite::Connection>>> = Arc::new(Mutex::new(HashMap::new()));
-    static ref REDIS_CONNECTIONS: Arc<Mutex<HashMap<String, redis::Connection>>> = Arc::new(Mutex::new(HashMap::new()));
-    static ref NATS_JETSTREAM: Arc<Mutex<HashMap<String, nats::jetstream::JetStream>>> = Arc::new(Mutex::new(HashMap::new()));
-}
+static SQLITE_CONNECTIONS: LazyLock<ConnSlots<rusqlite::Connection>> =
+    LazyLock::new(ConnSlots::new);
+static REDIS_CONNECTIONS: LazyLock<ConnPool<redis::Connection>> = LazyLock::new(ConnPool::new);
+static NATS_STORES: LazyLock<ConnSlots<async_nats::jetstream::kv::Store>> =
+    LazyLock::new(ConnSlots::new);
 
 fn is_redis_url(namespace: &str) -> bool {
-    namespace.starts_with("redis://") || namespace.starts_with("redis+tls://")
+    ["redis://", "rediss://", "redis+tls://"]
+        .iter()
+        .any(|scheme| namespace.starts_with(scheme))
 }
 
 fn is_nats_url(namespace: &str) -> bool {
-    namespace.starts_with("nats://")
+    namespace.starts_with("nats://") || namespace.starts_with("nats+tls://")
+}
+
+/// A `scheme://...` namespace of an unsupported scheme is an error: storing it as a SQLite
+/// namespace would silently write the data to the local database.
+fn unknown_scheme(namespace: &str) -> Option<String> {
+    let (scheme, _) = namespace.split_once("://")?;
+    let is_scheme = !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    is_scheme.then(|| format!(
+        "unsupported namespace scheme {:?}, expected redis://, rediss://, redis+tls://, nats://, nats+tls:// or a SQLite name",
+        scheme,
+    ))
+}
+
+/// Split `scheme://host/name` into the connection URL and the last path segment (the hash key
+/// or bucket name).
+fn split_name(url_text: &str) -> KvResult<(&str, &str)> {
+    let rest = url_text
+        .split_once("://")
+        .map_or(url_text, |(_, rest)| rest);
+    match rest.rsplit_once('/') {
+        Some((host, name)) if !host.is_empty() && !name.is_empty() => {
+            Ok((&url_text[..url_text.len() - name.len() - 1], name))
+        }
+        _ => Err(format!(
+            "invalid namespace {:?}, expected scheme://host/name",
+            crate::runtime::network::redact_url(url_text)
+        )),
+    }
 }
 
 mod redis_kv {
-    use crate::runtime::kv::REDIS_CONNECTIONS;
+    use super::{KvResult, REDIS_CONNECTIONS, split_name};
     use redis::Commands;
 
-    pub struct RedisHashOperation<'a> {
-        pub conn_url: &'a str,
-        pub hash_key: &'a str,
+    fn connect(conn_url: &str) -> KvResult<redis::Connection> {
+        crate::runtime::tls::install_default_provider();
+        // `redis+tls://` is an alias of `rediss://`, the only TLS scheme the redis crate parses
+        let conn_url = &conn_url.replacen("redis+tls://", "rediss://", 1);
+        redis::Client::open(conn_url.as_str())
+            .and_then(|client| {
+                client.get_connection_with_timeout(crate::runtime::network::CONNECT_TIMEOUT)
+            })
+            .and_then(|conn| {
+                // the kv commands are all quick: a silent server must not hang the program
+                conn.set_read_timeout(Some(crate::runtime::network::READ_TIMEOUT))?;
+                conn.set_write_timeout(Some(crate::runtime::network::READ_TIMEOUT))?;
+                Ok(conn)
+            })
+            .map_err(|e| {
+                format!(
+                    "failed to connect to {}: {}",
+                    crate::runtime::network::redact_url(conn_url),
+                    e
+                )
+            })
     }
 
-
-    impl<'a> RedisHashOperation<'a> {
-        pub fn from(url_text: &'a str) -> Self {
-            let offset = url_text.rfind('/').unwrap();
-            let hash_key = &url_text[offset + 1..];
-            let conn_url = &url_text[0..(url_text.len() - hash_key.len() - 1)];
-            Self {
-                conn_url,
-                hash_key,
+    /// Run `f` with a (pooled) connection, and the name of the hash in the namespace URL.
+    /// The connection is taken out of the pool while `f` runs, so no lock is held during I/O.
+    /// If a reused connection fails with an IO error (server restart, idle timeout), it is
+    /// dropped and `f` is retried once with a new connection.
+    fn with_conn<T>(
+        url_text: &str,
+        f: impl Fn(&mut redis::Connection, &str) -> redis::RedisResult<T>,
+    ) -> KvResult<T> {
+        let (conn_url, hash_key) = split_name(url_text)?;
+        let (mut conn, reused) = match REDIS_CONNECTIONS.take(conn_url) {
+            Some(conn) => (conn, true),
+            None => (connect(conn_url)?, false),
+        };
+        match f(&mut conn, hash_key) {
+            Err(e) if reused && is_broken(&e) => {
+                drop(conn);
+                let mut conn =
+                    connect(conn_url).map_err(|reconnect| format!("{} ({})", e, reconnect))?;
+                let result = f(&mut conn, hash_key);
+                if !matches!(&result, Err(e) if is_broken(e)) {
+                    REDIS_CONNECTIONS.put(conn_url, conn);
+                }
+                result.map_err(|e| e.to_string())
+            }
+            Err(e) if is_broken(&e) => Err(e.to_string()),
+            result => {
+                REDIS_CONNECTIONS.put(conn_url, conn);
+                result.map_err(|e| e.to_string())
             }
         }
     }
 
-    pub(crate) fn kv_get(url_text: &str, key: &str) -> String {
-        let operation = RedisHashOperation::from(url_text);
-        let mut pool = REDIS_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let client = redis::Client::open(operation.conn_url).unwrap();
-            client.get_connection().unwrap()
-        });
-        conn.hget(operation.hash_key, key).unwrap_or("".to_owned())
+    fn is_broken(e: &redis::RedisError) -> bool {
+        e.is_io_error() || e.is_connection_dropped() || e.is_unrecoverable_error()
     }
 
-    pub(crate) fn kv_put(url_text: &str, key: &str, value: &str) {
-        let operation = RedisHashOperation::from(url_text);
-        let mut pool = REDIS_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let client = redis::Client::open(operation.conn_url).unwrap();
-            client.get_connection().unwrap()
-        });
-        conn.hset::<&str, &str, &str, i32>(operation.hash_key, key, value).unwrap();
+    pub(crate) fn kv_get(url_text: &str, key: &str) -> KvResult<String> {
+        with_conn(url_text, |conn, hash_key| {
+            conn.hget::<_, _, Option<String>>(hash_key, key)
+                .map(Option::unwrap_or_default)
+        })
     }
 
-    pub(crate) fn kv_delete(url_text: &str, key: &str) {
-        let operation = RedisHashOperation::from(url_text);
-        let mut pool = REDIS_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let client = redis::Client::open(operation.conn_url).unwrap();
-            client.get_connection().unwrap()
-        });
-        conn.hdel::<&str, &str, i32>(operation.hash_key, key).unwrap();
+    pub(crate) fn kv_put(url_text: &str, key: &str, value: &str) -> KvResult<()> {
+        with_conn(url_text, |conn, hash_key| {
+            conn.hset::<_, _, _, i32>(hash_key, key, value).map(drop)
+        })
     }
 
-    pub(crate) fn kv_clear(url_text: &str) {
-        let operation = RedisHashOperation::from(url_text);
-        let mut pool = REDIS_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let client = redis::Client::open(operation.conn_url).unwrap();
-            client.get_connection().unwrap()
-        });
-        conn.del::<&str, i32>(operation.hash_key).unwrap();
+    pub(crate) fn kv_delete(url_text: &str, key: &str) -> KvResult<()> {
+        with_conn(url_text, |conn, hash_key| {
+            conn.hdel::<_, _, i32>(hash_key, key).map(drop)
+        })
+    }
+
+    pub(crate) fn kv_clear(url_text: &str) -> KvResult<()> {
+        with_conn(url_text, |conn, hash_key| {
+            conn.del::<_, i32>(hash_key).map(drop)
+        })
     }
 }
 
 mod nats_kv {
-    use nats::jetstream::JetStream;
-    use crate::runtime::kv::NATS_JETSTREAM;
+    use super::{KvResult, NATS_STORES, split_name};
+    use crate::runtime::network::{nats_block_on, nats_client};
+    use async_nats::jetstream::ErrorCode;
+    use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind, KeyValueError};
+    use async_nats::jetstream::kv::{Config, Store};
+    use futures_util::TryStreamExt;
+    use std::error::Error;
 
-    pub struct NatsKvOperation<'a> {
-        pub conn_url: &'a str,
-        pub bucket: &'a str,
+    /// The (pooled) key-value store named in the namespace URL, created if needed.
+    fn store(url_text: &str) -> KvResult<Store> {
+        NATS_STORES.with_conn(url_text, || open_store(url_text), |store| Ok(store.clone()))
     }
 
-    impl<'a> NatsKvOperation<'a> {
-        pub fn from(url_text: &'a str) -> Self {
-            let offset = url_text.rfind('/').unwrap();
-            let bucket = &url_text[offset + 1..];
-            let conn_url = &url_text[0..(url_text.len() - bucket.len() - 1)];
-            Self {
-                conn_url,
-                bucket,
+    fn open_store(url_text: &str) -> KvResult<Store> {
+        let (conn_url, bucket) = split_name(url_text)?;
+        let conn_url = conn_url.replacen("nats+tls://", "tls://", 1);
+        let client = nats_client(&conn_url)?;
+        nats_block_on(async {
+            let jetstream = async_nats::jetstream::new(client);
+            match jetstream.get_key_value(bucket).await {
+                Ok(store) => Ok(store),
+                Err(e) if is_bucket_missing(&e) => jetstream
+                    .create_key_value(Config {
+                        bucket: bucket.to_string(),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| format!("failed to create bucket {:?}: {}", bucket, e)),
+                Err(e) => Err(format!("failed to open bucket {:?}: {}", bucket, e)),
             }
-        }
+        })
     }
 
-    pub(crate) fn kv_get(url_text: &str, key: &str) -> String {
-        let operation = NatsKvOperation::from(url_text);
-        let mut pool = NATS_JETSTREAM.lock().unwrap();
-        let jetstream = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let nc = nats::connect(operation.conn_url).unwrap();
-            nats::jetstream::new(nc)
-        });
-        let store = kv_store(&jetstream, operation.bucket);
-        if let Ok(value) = store.get(key) {
-            if let Some(bytes) = value {
-                return String::from_utf8(bytes).unwrap();
-            }
-        }
-        "".to_owned()
+    /// Whether the server answered that the bucket does not exist, as opposed to a failed request.
+    pub(super) fn is_bucket_missing(e: &KeyValueError) -> bool {
+        e.source()
+            .and_then(|source| source.downcast_ref::<GetStreamError>())
+            .is_some_and(|source| {
+                matches!(source.kind(), GetStreamErrorKind::JetStream(e)
+                    if e.kind() == ErrorCode::STREAM_NOT_FOUND)
+            })
     }
 
-    pub(crate) fn kv_put(url_text: &str, key: &str, value: &str) {
-        let operation = NatsKvOperation::from(url_text);
-        let mut pool = NATS_JETSTREAM.lock().unwrap();
-        let jetstream = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let nc = nats::connect(operation.conn_url).unwrap();
-            nats::jetstream::new(nc)
-        });
-        let store = kv_store(&jetstream, operation.bucket);
-        store.put(key, value).unwrap();
+    pub(crate) fn kv_get(url_text: &str, key: &str) -> KvResult<String> {
+        let store = store(url_text)?;
+        let value = nats_block_on(store.get(key))?;
+        Ok(value
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default())
     }
 
-    pub(crate) fn kv_delete(url_text: &str, key: &str) {
-        let operation = NatsKvOperation::from(url_text);
-        let mut pool = NATS_JETSTREAM.lock().unwrap();
-        let jetstream = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let nc = nats::connect(operation.conn_url).unwrap();
-            nats::jetstream::new(nc)
-        });
-        let store = kv_store(&jetstream, operation.bucket);
-        store.delete(key).unwrap();
+    pub(crate) fn kv_put(url_text: &str, key: &str, value: &str) -> KvResult<()> {
+        let store = store(url_text)?;
+        nats_block_on(store.put(key, value.to_string().into())).map(drop)
     }
 
-    pub(crate) fn kv_clear(_url_text: &str) {
-        /*let operation = NatsKvOperation::from(url_text);
-        let mut pool = NATS_JETSTREAM.lock().unwrap();
-        let jetstream = pool.entry(operation.conn_url.to_string()).or_insert_with(|| {
-            let nc = nats::connect(operation.conn_url).unwrap();
-            nats::jetstream::new(nc)
-        });
-        jetstream.delete_key_value(operation.bucket).unwrap();*/
+    pub(crate) fn kv_delete(url_text: &str, key: &str) -> KvResult<()> {
+        let store = store(url_text)?;
+        nats_block_on(store.delete(key))
     }
 
-    fn kv_store(jetstream: &JetStream, bucket: &str) -> nats::kv::Store {
-        if let Ok(store) = jetstream.key_value(bucket) {
+    /// Purge every key of the bucket, history included.
+    pub(crate) fn kv_clear(url_text: &str) -> KvResult<()> {
+        let store = store(url_text)?;
+        let keys: Vec<String> = nats_block_on(async {
             store
-        } else {
-            jetstream.create_key_value(&nats::kv::Config {
-                bucket: bucket.to_string(),
-                ..Default::default()
-            }).unwrap()
+                .keys()
+                .await
+                .map_err(|e| e.to_string())?
+                .try_collect()
+                .await
+                .map_err(|e| e.to_string())
+        })?;
+        // one timeout per key: a big bucket is not a stuck server
+        for key in keys {
+            nats_block_on(store.purge(key))?;
         }
+        Ok(())
     }
 }
 
 mod sqlite_kv {
+    use super::{KvResult, SQLITE_CONNECTIONS};
     use rusqlite::{Connection, OptionalExtension};
-    use crate::runtime::kv::{SQLITE_CONNECTIONS};
 
-    pub(crate) fn kv_get(namespace: &str, key: &str) -> String {
-        let mut pool = SQLITE_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry("local".to_owned()).or_insert_with(|| {
-            create_sqlite_kv_conn()
-        });
-        let real_key = format!("{}.{}", namespace, key);
-        let mut stmt = conn.prepare_cached("SELECT value FROM kv WHERE key = ?").unwrap();
-        let value = stmt.query_row(rusqlite::params![real_key], |row| row.get(0))
-            .optional().unwrap();
-        value.unwrap_or("".to_owned())
+    /// Run `f` with the local SQLite database (~/.awk/sqlite.db).
+    fn with_conn<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> KvResult<T> {
+        SQLITE_CONNECTIONS.with_conn("local", create_sqlite_kv_conn, |conn| {
+            f(conn).map_err(|e| e.to_string())
+        })
     }
 
-    pub(crate) fn kv_delete(namespace: &str, key: &str) {
-        let mut pool = SQLITE_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry("local".to_owned()).or_insert_with(|| {
-            create_sqlite_kv_conn()
-        });
-        let real_key = format!("{}.{}", namespace, key);
-        let mut stmt = conn.prepare_cached("DELETE FROM kv WHERE key = ?").unwrap();
-        stmt.execute(rusqlite::params![real_key]).unwrap();
+    pub(crate) fn kv_get(namespace: &str, key: &str) -> KvResult<String> {
+        with_conn(|conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT value FROM kv_store WHERE ns = ? AND key = ?")?;
+            let value: Option<String> = stmt
+                .query_row(rusqlite::params![namespace, key], |row| row.get(0))
+                .optional()?;
+            Ok(value.unwrap_or_default())
+        })
     }
 
-    pub(crate) fn kv_clear(namespace: &str) {
-        let mut pool = SQLITE_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry("local".to_owned()).or_insert_with(|| {
-            create_sqlite_kv_conn()
-        });
-        let key_name_pattern = format!("{}.%", namespace);
-        let mut stmt = conn.prepare_cached("DELETE FROM kv WHERE key like ?").unwrap();
-        stmt.execute(rusqlite::params![key_name_pattern]).unwrap();
+    pub(crate) fn kv_delete(namespace: &str, key: &str) -> KvResult<()> {
+        with_conn(|conn| {
+            conn.prepare_cached("DELETE FROM kv_store WHERE ns = ? AND key = ?")?
+                .execute(rusqlite::params![namespace, key])
+                .map(drop)
+        })
     }
 
-    pub(crate) fn kv_put(namespace: &str, key: &str, value: &str) {
-        let mut pool = SQLITE_CONNECTIONS.lock().unwrap();
-        let conn = pool.entry("local".to_owned()).or_insert_with(|| {
-            create_sqlite_kv_conn()
-        });
-        let real_key = format!("{}.{}", namespace, key);
-        let mut stmt = conn.prepare_cached("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)").unwrap();
-        stmt.execute(rusqlite::params![real_key, value]).unwrap();
+    pub(crate) fn kv_clear(namespace: &str) -> KvResult<()> {
+        with_conn(|conn| {
+            conn.prepare_cached("DELETE FROM kv_store WHERE ns = ?")?
+                .execute(rusqlite::params![namespace])
+                .map(drop)
+        })
     }
 
-    fn create_sqlite_kv_conn() -> Connection {
-        let awk_config_dir = dirs::home_dir().unwrap().join(".awk");
-        if !awk_config_dir.exists() {
-            std::fs::create_dir_all(&awk_config_dir).unwrap();
+    pub(crate) fn kv_put(namespace: &str, key: &str, value: &str) -> KvResult<()> {
+        with_conn(|conn| {
+            conn.prepare_cached(
+                "INSERT OR REPLACE INTO kv_store (ns, key, value) VALUES (?, ?, ?)",
+            )?
+            .execute(rusqlite::params![namespace, key, value])
+            .map(drop)
+        })
+    }
+
+    /// Namespace and key are separate columns, so `kv_clear` matches the namespace exactly.
+    /// Rows of the legacy `kv (key = "<ns>.<key>")` table are copied once, split at the first '.';
+    /// the legacy table itself is left untouched.
+    fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+        let exists = |table: &str| -> rusqlite::Result<bool> {
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                [table],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+        };
+        if exists("kv_store")? {
+            return Ok(());
         }
+        let legacy = exists("kv")?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "CREATE TABLE kv_store (ns TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY (ns, key))",
+            [],
+        )?;
+        if legacy {
+            tx.execute(
+                "INSERT OR IGNORE INTO kv_store (ns, key, value) \
+                 SELECT substr(key, 1, instr(key, '.') - 1), substr(key, instr(key, '.') + 1), value \
+                 FROM kv WHERE instr(key, '.') > 0",
+                [],
+            )?;
+        }
+        tx.commit()
+    }
+
+    fn create_sqlite_kv_conn() -> KvResult<Connection> {
+        let awk_config_dir = dirs::home_dir()
+            .ok_or("cannot find the home directory")?
+            .join(".awk");
+        std::fs::create_dir_all(&awk_config_dir)
+            .map_err(|e| format!("cannot create {}: {}", awk_config_dir.display(), e))?;
         let sqlite_kv_db = awk_config_dir.join("sqlite.db");
-        let conn = Connection::open(sqlite_kv_db.as_path()).unwrap();
-        conn.set_prepared_statement_cache_capacity(128);
-        {
-            let mut stmt = conn.prepare_cached(
-                "CREATE TABLE IF NOT EXISTS kv (key VARCHAR UNIQUE, value VARCHAR)",
-            ).unwrap();
-            stmt.execute(rusqlite::params![]).unwrap();
-        }
-        conn
+        let open = || -> rusqlite::Result<Connection> {
+            let conn = crate::runtime::sqlite::open_connection(sqlite_kv_db.as_path())?;
+            conn.set_prepared_statement_cache_capacity(128);
+            init_schema(&conn)?;
+            Ok(conn)
+        };
+        open().map_err(|e| format!("cannot open {}: {}", sqlite_kv_db.display(), e))
     }
 }
 
-
 #[cfg(test)]
+#[allow(dead_code)]
 mod tests {
     use super::*;
+    use async_nats::jetstream;
+    use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind, KeyValueError};
+    use async_nats::jetstream::context::{KeyValueErrorKind, RequestErrorKind};
+
+    fn get_bucket_error(source: GetStreamError) -> KeyValueError {
+        KeyValueError::with_source(KeyValueErrorKind::GetBucket, source)
+    }
+
+    fn jetstream_error(code: u64) -> GetStreamError {
+        let body = format!(r#"{{"code":503,"err_code":{code},"description":"test"}}"#);
+        let error: jetstream::Error = serde_json::from_str(&body).unwrap();
+        GetStreamError::new(GetStreamErrorKind::JetStream(error))
+    }
 
     #[test]
+    fn only_stream_not_found_means_bucket_missing() {
+        let missing = jetstream_error(jetstream::ErrorCode::STREAM_NOT_FOUND.0);
+        assert!(nats_kv::is_bucket_missing(&get_bucket_error(missing)));
+
+        let unavailable = jetstream_error(jetstream::ErrorCode::JETSTREAM_NOT_ENABLED.0);
+        assert!(!nats_kv::is_bucket_missing(&get_bucket_error(unavailable)));
+
+        let request = GetStreamError::with_source(
+            GetStreamErrorKind::Request,
+            jetstream::context::RequestError::new(RequestErrorKind::TimedOut),
+        );
+        assert!(!nats_kv::is_bucket_missing(&get_bucket_error(request)));
+
+        let invalid = KeyValueError::new(KeyValueErrorKind::InvalidStoreName);
+        assert!(!nats_kv::is_bucket_missing(&invalid));
+    }
+
+    #[test]
+    #[cfg(feature = "network-tests")]
     fn test_put() {
         let namespace = "demo";
         kv_put(namespace, "name", "Jackie");
@@ -281,47 +436,142 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "network-tests")]
     fn test_redis_operations() {
-        let namespace = "redis://localhost:6379/demo1";
+        let namespace = "redis://127.0.0.1:6379/demo1";
         let key = "nick";
-        redis_kv::kv_put(namespace, key, "Jackie");
-        let mut value = redis_kv::kv_get(namespace, key);
+        redis_kv::kv_put(namespace, key, "Jackie").unwrap();
+        let mut value = redis_kv::kv_get(namespace, key).unwrap();
         assert_eq!(value, "Jackie");
-        redis_kv::kv_delete(namespace, key);
-        value = redis_kv::kv_get(namespace, key);
+        redis_kv::kv_delete(namespace, key).unwrap();
+        value = redis_kv::kv_get(namespace, key).unwrap();
         assert_eq!(value, "");
     }
 
     #[test]
-    fn test_parse_redis_url() {
-        let url = "redis://localhost:6379/demo1";
-        let operation = redis_kv::RedisHashOperation::from(url);
-        println!("{}", operation.conn_url);
+    fn test_split_name() {
+        assert_eq!(
+            split_name("redis://localhost:6379/demo1"),
+            Ok(("redis://localhost:6379", "demo1"))
+        );
+        assert_eq!(
+            split_name("nats://localhost:4222/bucket1"),
+            Ok(("nats://localhost:4222", "bucket1"))
+        );
+        assert!(split_name("redis://localhost:6379").is_err());
+        assert!(split_name("redis://localhost:6379/").is_err());
     }
 
     #[test]
-    fn test_parse_nats_url() {
-        let url = "nats://localhost:4222/bucket1";
-        let operation = nats_kv::NatsKvOperation::from(url);
-        println!("{}", operation.conn_url);
-        println!("{}", operation.bucket);
+    #[cfg(feature = "network-tests")]
+    fn test_unreachable_server_is_not_fatal() {
+        // port 1 is never a redis or nats server: errors are warnings, not panics.
+        assert_eq!(kv_get("redis://127.0.0.1:1/demo", "nick"), "");
+        kv_put("redis://127.0.0.1:1/demo", "nick", "Jackie");
+        assert_eq!(kv_get("nats://127.0.0.1:1/bucket", "nick"), "");
+        assert_eq!(kv_get("redis://no-hash-key", "nick"), "");
+        assert_eq!(kv_get("rediss://127.0.0.1:1/demo", "nick"), "");
+        assert_eq!(kv_get("redis+tls://127.0.0.1:1/demo", "nick"), "");
     }
 
     #[test]
+    fn test_namespace_routing() {
+        for url in ["redis://h/x", "rediss://h/x", "redis+tls://h/x"] {
+            assert!(is_redis_url(url), "{}", url);
+        }
+        assert!(unknown_scheme("redis+ssl://h/x").is_some());
+        assert!(unknown_scheme("mongodb://h/x").is_some());
+        assert!(unknown_scheme("demo").is_none());
+        assert!(unknown_scheme("a b://c").is_none());
+        // an unknown scheme is not written to the local SQLite database
+        kv_put("zawk-unknown://h/x", "k", "v");
+        assert_eq!(sqlite_kv::kv_get("zawk-unknown://h/x", "k").unwrap(), "");
+    }
+
+    #[test]
+    #[cfg(feature = "network-tests")]
     fn test_nats_get() {
         let value = "Jackie";
-        let url = "nats://localhost:4222/bucket2";
-        nats_kv::kv_put(url, "nick", value);
-        let value = nats_kv::kv_get(url, "nick");
-        println!("{}", value);
+        let url = "nats://localhost:14222/bucket1";
+        nats_kv::kv_put(url, "nick", value).unwrap();
+        assert_eq!(nats_kv::kv_get(url, "nick").unwrap(), value);
+        nats_kv::kv_put(url, "phone", "138xxx").unwrap();
+        nats_kv::kv_delete(url, "nick").unwrap();
+        assert_eq!(nats_kv::kv_get(url, "nick").unwrap(), "");
+        nats_kv::kv_clear(url).unwrap();
+        assert_eq!(nats_kv::kv_get(url, "phone").unwrap(), "");
+    }
+
+    /// A NATS server that takes connections and requests but never answers a request, so that
+    /// JetStream calls wait for their timeout. Sends one message on the channel for each request.
+    fn nats_server_ignoring_requests() -> (u16, std::sync::mpsc::Receiver<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"INFO {\"server_id\":\"mock\",\"server_name\":\"mock\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":true,\"max_payload\":1048576}\r\n")
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = stream.read(&mut buf) {
+                let request = String::from_utf8_lossy(&buf[..n]);
+                if request.contains("PING") {
+                    stream.write_all(b"PONG\r\n").unwrap();
+                }
+                if request.contains("PUB ") {
+                    let _ = request_tx.send(());
+                }
+            }
+        });
+        (port, request_rx)
+    }
+
+    #[test]
+    #[cfg(feature = "network-tests")]
+    fn test_nats_store_does_not_block_other_urls() {
+        let (port, requests) = nats_server_ignoring_requests();
+        std::thread::spawn(move || {
+            nats_kv::kv_get(&format!("nats://127.0.0.1:{}/bucket", port), "k")
+        });
+        requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // the bucket above is still waiting for the server: this call must not wait for it
+        let start = std::time::Instant::now();
+        assert!(nats_kv::kv_get("nats://127.0.0.1:1/bucket", "k").is_err());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_sqlite_clear_is_exact() {
+        sqlite_kv::kv_put("zawk_t.demo", "k", "1").unwrap();
+        sqlite_kv::kv_put("zawk_t_dxmo", "k", "2").unwrap();
+        sqlite_kv::kv_put("zawk_t", "demo.k", "3").unwrap();
+        sqlite_kv::kv_clear("zawk_t_d_mo").unwrap();
+        sqlite_kv::kv_clear("ZAWK_T.DEMO").unwrap();
+        assert_eq!(sqlite_kv::kv_get("zawk_t.demo", "k").unwrap(), "1");
+        assert_eq!(sqlite_kv::kv_get("zawk_t_dxmo", "k").unwrap(), "2");
+        assert_eq!(sqlite_kv::kv_get("zawk_t", "demo.k").unwrap(), "3");
+        sqlite_kv::kv_clear("zawk_t.demo").unwrap();
+        assert_eq!(sqlite_kv::kv_get("zawk_t.demo", "k").unwrap(), "");
+        assert_eq!(sqlite_kv::kv_get("zawk_t", "demo.k").unwrap(), "3");
+        for ns in ["zawk_t_dxmo", "zawk_t"] {
+            sqlite_kv::kv_clear(ns).unwrap();
+        }
     }
 
     #[test]
     fn test_sqlite_get() {
         let namespace = "demo";
-        sqlite_kv::kv_put(namespace, "nick", "Jackie");
-        let value = sqlite_kv::kv_get(namespace, "nick");
+        sqlite_kv::kv_put(namespace, "nick", "Jackie").unwrap();
+        let value = sqlite_kv::kv_get(namespace, "nick").unwrap();
         println!("{}", value);
-        sqlite_kv::kv_clear(namespace);
+        sqlite_kv::kv_clear(namespace).unwrap();
     }
 }

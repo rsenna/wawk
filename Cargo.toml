@@ -1,13 +1,12 @@
 [package]
 name = "zawk"
-version = "0.5.25"
+version = "0.8.0"
 authors = [
     "Eli Rosenthal <ezr@cs.brown.edu>",
     "linux_china <libing.chen@gmail.com>",
 ]
-edition = "2021"
+edition = "2024"
 description = "An efficient Awk-like language implementation by Rust with stdlib"
-homepage = "https://github.com/linux-china/zawk"
 repository = "https://github.com/linux-china/zawk"
 readme = "README.md"
 keywords = ["awk", "csv", "tsv", "etl", "stdlib"]
@@ -18,160 +17,246 @@ build = "build.rs"
 
 [dependencies]
 log = "0.4"
-env_logger = "0.11"
+env_logger = { version = "0.11"}
 anyhow = "1.0"
-petgraph = "0.7"
-smallvec = "1.14"
-hashbrown = "0.15"
-growable-bloom-filter = "2"
-lazy_static = "1.5"
-regex = "1.11"
+petgraph = "0.8"
+smallvec = "1.16"
+hashbrown = "0.17"
+foldhash = "0.2"
+growable-bloom-filter = "2.1"
+regex = "1.13"
 regex-syntax = "0.8"
+regex-automata = "0.4"
 itoa = "1.0"
 ryu = "1.0"
 libc = "0.2"
-rand = { version = "0.9", features = ["default"] }
-rand_core = { version = "0.9" }
-lalrpop-util = "0.22.1"
-unicode-xid = "0.2.4"
-llvm-sys = { version = "150.2.1", optional = true }
-clap = "4.5"
+rand = { version = "0.10", features = ["default"] }
+lalrpop-util = "0.23.2"
+unicode-xid = "0.2.6"
+clap = "4.6"
 crossbeam-channel = "0.5"
 crossbeam = "0.8"
-num_cpus = "1.16"
+num_cpus = "1.17"
 cfg-if = "1.0"
-memchr = "2.7"
+memchr = "2.8"
+simdutf8 = "0.1"
 grep-cli = "0.1"
 termcolor = "1.4"
-itertools = "0.14"
+colored = "3.1"
+itertools = "0.15"
 num-traits = "0.2"
 paste = "1.0"
-cranelift = "0.118"
-cranelift-codegen = "0.118"
-cranelift-frontend = "0.118"
-cranelift-module = "0.118"
-cranelift-native = "0.118"
-cranelift-jit = "0.118"
-fast-float = "0.2"
-bumpalo = { version = "3.17", features = ["collections"] }
-target-lexicon = "0.13"
-uuid = { version = "1.16", features = ["v4", "v7", "fast-rng"] }
-ulid = "1"
+cranelift = "0.138.1"
+cranelift-codegen = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-native = "0.138.1"
+cranelift-jit = "0.138.1"
+fast-float2 = "0.2.4"
+bumpalo = { version = "3.20", features = ["collections"] }
+uuid = { version = "1.29", features = ["v4", "v7", "fast-rng"] }
+ulid = "3.0"
 tsid = "0.3"
 rs-snowflake = "0.6"
 fend-core = "1.5"
-evalexpr = "12"
+rust_decimal = { version = "1.43", default-features = false, features = ["std"] }
+evalexpr = "14.0"
 chrono = "0.4"
+jiff = "=0.2"
 chrono-systemd-time = "0.4.0"
-dateparser = "0.2"
+dateparser = "0.3"
 base58 = "0.2"
-base64 = "0.22"
-base-62 = "0.1"
+base64 = "0.23"
 base85 = "2"
-data-encoding = "2"
-urlencoding = "2"
+data-encoding = "2.11"
+urlencoding = "2.1"
 flate2 = "1.1"
+zstd = { version = "0.14", default-features = false }
+lz4_flex = "0.14"
+bzip2 = "0.6"
+liblzma = { version = "0.4", default-features = false, features = ["static"] }
 url = "2.5"
 email_address = "0.2"
-sha2 = "0.10"
-md5 = "0.7"
-crc = "3"
+sha2 = "0.11"
+md5 = "0.8"
+crc = "3.4"
 adler = "1"
-hmac = "0.12"
-jsonwebtoken = { version = "10", features = ["use_pem"] }
-bcrypt = "0.17"
-cbc = "0.1"
-aes-gcm = "0.10"
-aes = "0.8"
+hmac = "0.13.0"
+lru = "=0.18"
+jsonwebtoken = { version = "12.0.0", features = ["use_pem", "rust_crypto"] }
+bcrypt = "0.19"
+cbc = "0.2"
+aes-gcm = "0.11"
+aes = "0.9"
 murmur3 = "0.5"
 xxhash-rust = { version = "0.8", features = ["xxh32", "xxh64"] }
-blake3 = "1.7"
+blake3 = "1.8"
 hex = "0.4"
-miniserde = "0.1"
 serde = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "arbitrary_precision"] }
 serde_json_path = "0.7"
 sxd-document = "0.3"
 sxd-xpath = "0.4"
 tl = { version = "0.7" }
-logos = "0.15"
 local-ip-address = "0.6"
-reqwest = { version = "0.12", features = ["blocking", "json"] }
-oneio = { version = "0.17", default-features = false, features = [
-    "remote",
-    "compressions",
-] }
-nats = { git = "https://github.com/nats-io/nats.rs", rev = "db712168900dc74e2e8982c651d716186bef4fc9" }
-paho-mqtt = { version = "0.13", features = ["vendored-ssl"] }
-redis = "0.29"
-minio = { git = "https://github.com/minio/minio-rs" }
-tokio = { version = "1", features = ["full"] }
+# decodes HTTP bodies read with `std::io::Read` as reqwest's `text()` does
+encoding_rs = "0.8"
+mime = "0.3"
+# gzip/deflate/zstd: responses are decompressed transparently (also when a script sets
+# Accept-Encoding itself), so compressed bytes are never read as text. brotli is left out for size:
+# `br` is removed from an Accept-Encoding set by a script, and a br body is an error
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "charset", "rustls-no-provider", "gzip", "deflate", "zstd"] }
+async-nats = { version = "0.53", default-features = false, features = ["ring", "kv", "nuid"] }
+confluent-kafka = { version = "1.0", default-features = false, features = ["lz4", "gzip", "snappy", "zstd"] }
+redis = { version = "1.8", default-features = false, features = ["tls-rustls"] }
+opendal = { version = "0.59", default-features = false, features = ["services-s3", "executors-tokio", "layers-retry", "layers-timeout"] }
+# the reqwest transport of opendal without its aws-lc-rs provider: rustls uses ring, as the other dependencies do
+opendal-http-transport-reqwest = { version = "0.59", default-features = false, features = ["rustls-no-provider"] }
+futures-util = "0.3.34"
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "macros", "net", "time"] }
 mime_guess = "2"
-dirs = "6"
-notify-rust = "4"
-dotenv = "0.15"
-tempfile = "3.19"
-whoami = "1.6"
-shlex = "1"
-shell-escape = "0.1"
-pad = "0.1"
-rusqlite = { version = "0.34", features = ["bundled"] }
-libsql = { version = "0.9", default-features = false, features = [
-    "core",
-    "remote",
-] }
-libsql-sys = { version = "0.9", features = ["rusqlite"] }
-mysql = { version = "26" }
+dirs = "7"
+dotenvy = "0.15.7"
+whoami = "2.1"
+shlex = "2.0"
+shell-escape = "0.1.5"
+pad = "0.1.6"
+rusqlite = { version = "0.43", features = ["bundled", "column_decltype"] }
+mysql = { version = "28.0", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 postgres = { version = "0.19", features = [
     "with-chrono-0_4",
     "with-time-0_3",
     "with-uuid-1",
+    "with-serde_json-1",
 ] }
-csv = "1.3"
+csv = "1.4"
+# LZ4 codecs, to keep the binary small.
+parquet = { version = "60.2", default-features = false, features = ["snap", "zstd", "lz4"] }
+# Avro Object Container Files (`-i avro`, `-o avro`): Value API only, without Arrow.
+apache-avro = { version = "0.23", default-features = false, features = ["snappy", "zstandard", "bzip", "xz"] }
+bytes = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 semver = "1"
-ctor = "0.4"
-unicode-segmentation = "1.12"
-fake = "4"
-identitycard = "0.1"
-passwords = "3"
-Inflector = "0.11"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+fake = "5.1"
+passwords = "3.1.19"
 prometheus-parse = "0.2"
-figlet-rs = "0.1"
-ini = "1.3"
+figlet-rs = "1.0"
+ini = "2.0"
 java-properties = "2"
-time = "0.3.37"
-lettre = "0.11"
+time = "0.3.55"
+lettre = { version = "0.11.25", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls", "ring", "rustls-native-certs"] }
+thiserror = "2.0.21"
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
+# explicit ring provider for MQTT over TLS: rustls has both ring and aws-lc-rs enabled by other dependencies
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-postgres-rustls = "0.14.0"
+strsim = "0.11"
+calamine = "0.38.0"
+rust_xlsxwriter = "0.104"
+textwrap = { version = "0.16.4" }
+grok = { version = "2.4.1", default-features = false, features = ["fancy-regex"] }
+# explicit version of fancy-regex used by grok
+fancy-regex = "=0.14"
 
 [target.'cfg(target_family = "unix")'.dependencies]
-tikv-jemallocator = { version = "0.6" }
+tikv-jemallocator = { version = "0.7" }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-openssl = { version = "0.10", features = ["vendored"] }
+# macOS shows desktop notifications through `osascript`: notify-rust links AppKit/Foundation, which adds ~2 ms to every startup
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4"
+
+#[target.'cfg(target_os = "linux")'.dependencies]
+#openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
-assert_cmd = "2.0"
+assert_cmd = "2.2"
 testresult = "0.4"
-rstest = "0.25"
+rstest = "0.29"
+tempfile = "3.27"
 
 [build-dependencies]
-lalrpop = "0.22.1"
+lalrpop = "0.23.2"
 
 [features]
-default = []
-# Certain features leverage the AVX2 instruction set, but AVX2 can often make
-# the entire application slightly slower, even on chips that support it. For
-# those cases, consider disabling allow_avx2.
+default = ["allow_avx2"]
+# Use the AVX2 kernels (CSV/TSV/byte/whitespace splitters) when the CPU has AVX2,
+# detected at run time; SSE2 otherwise. The frequency drop that once made AVX2
+# slower overall was a Haswell/Broadwell-era issue; build with
+# `--no-default-features` to get the SSE2-only kernels.
 allow_avx2 = []
-llvm_backend = ["dep:llvm-sys"]
 unstable = []
+network-tests = []
+
+[profile.dev.package."*"]
+# Set the default for dependencies in Development mode.
+opt-level = 1
+debug-assertions = true
+
+[profile.dev]
+# Turn on a small amount of optimisation in Development mode.
+opt-level = 1
+debug-assertions = true
 
 [profile.release]
 strip = true
 lto = true
-opt-level = "z"
+opt-level = 3
 codegen-units = 1
+debug = false
+incremental = false
+
+# opt-level = 3 for performance, and opt-level = "s" for size.
+[profile.release.package]
+parquet = { opt-level = "s" }
+apache-avro = { opt-level = "s" }
+calamine = { opt-level = "s" }
+async-nats = { opt-level = "s" }
+rumqttc = { opt-level = "s" }
+redis = { opt-level = "s" }
+mysql = { opt-level = "s" }
+mysql_common = { opt-level = "s" }
+tokio-postgres = { opt-level = "s" }
+postgres-protocol = { opt-level = "s" }
+opendal-core = { opt-level = "s" }
+opendal-service-s3 = { opt-level = "s" }
+reqsign-core = { opt-level = "s" }
+reqsign-aws-core = { opt-level = "s" }
+reqsign-aws-v4 = { opt-level = "s" }
+quick-xml = { opt-level = "s" }
+lettre = { opt-level = "s" }
+jsonwebtoken = { opt-level = "s" }
+rsa = { opt-level = "s" }
+fend-core = { opt-level = "s" }
+evalexpr = { opt-level = "s" }
+fake = { opt-level = "s" }
+sxd-document = { opt-level = "s" }
+sxd-xpath = { opt-level = "s" }
+tl = { opt-level = "s" }
+pulldown-cmark = { opt-level = "s" }
+notify-rust = { opt-level = "s" }
+figlet-rs = { opt-level = "s" }
+clap_builder = { opt-level = "s" }
+# cc 会读取 cargo 的 OPT_LEVEL，所以 bundled SQLite 的 C 代码也会用 -Os 编译
+libsqlite3-sys = { opt-level = "s" }
 
 # The profile that 'cargo dist' will build with
 [profile.dist]
 inherits = "release"
 lto = true
+
+# profile for AI agent to compile and check
+[profile.agent]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = true
+codegen-units = 256
+lto = false
+panic = "unwind"
+
+[profile.agent.package."*"]
+opt-level = 1

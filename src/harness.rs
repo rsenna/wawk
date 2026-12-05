@@ -2,8 +2,6 @@
 //! "everything but main" end to end; there's a test suite at the end.
 #[cfg(feature = "unstable")]
 use crate::bytecode::Interp;
-#[cfg(feature = "llvm_backend")]
-use crate::codegen::llvm;
 use crate::{
     arena::Arena,
     ast,
@@ -14,18 +12,16 @@ use crate::{
     parsing::syntax,
     pushdown::FieldSet,
     runtime::{
-        self,
+        self, ChainedReader,
         splitter::{
             batch::{ByteReader, CSVReader, InputFormat},
             regex::RegexSplitter,
         },
         writers::testing::FakeFs,
-        ChainedReader,
     },
     types::{self, get_types},
 };
 
-use cfg_if::cfg_if;
 use hashbrown::HashMap;
 use std::io::{self, Write};
 use std::iter::FromIterator;
@@ -167,73 +163,6 @@ pub(crate) fn run_program<'a>(
     run_prog(a, stmt, stdin, esc, ifmt, strat)
 }
 
-cfg_if! {
-    if #[cfg(all(feature="llvm_backend", feature="unstable"))] {
-        pub(crate) fn compile_llvm(prog: &str, esc: Escaper) -> Result<()> {
-            let a = Arena::default();
-            let stmt = parse_program(prog, &a, esc, ExecutionStrategy::Serial)?;
-            let mut ctx = cfg::ProgramContext::from_prog(&a, stmt, esc)?;
-            compile::compile_llvm(&mut ctx, CODEGEN_CONFIG)
-        }
-    }
-}
-
-cfg_if! {
-    if #[cfg(feature="llvm_backend")] {
-        pub(crate) fn dump_llvm(prog: &str, esc: Escaper) -> Result<String> {
-            let a = Arena::default();
-            let stmt = parse_program(prog, &a, esc, ExecutionStrategy::Serial)?;
-            let mut ctx = cfg::ProgramContext::from_prog(&a, stmt, esc)?;
-            compile::dump_llvm(&mut ctx, CODEGEN_CONFIG)
-        }
-
-        // The run_llvm path implements a subset of the logic in main that specializes the input
-        // readers for whitespace, or single-byte-separator splitter implementations. The bytecode
-        // path does not, because we want to ensure that the logic works when using the more
-        // general regex-based splitter.
-        pub(crate) fn run_llvm(
-            prog: &str,
-            stdin: impl Into<String>,
-            esc: Escaper,
-            ifmt: Option<InputFormat>,
-            strat: ExecutionStrategy,
-        ) -> Result<String> {
-            let a = Arena::default();
-            let stmt = parse_program(prog, &a, esc, strat)?;
-            let mut ctx = cfg::ProgramContext::from_prog(&a, stmt, esc)?;
-            ctx.fold_regex_constants = true;
-            let sep_analysis = ctx.analyze_sep_assignments();
-            if _PRINT_DEBUG_INFO {
-                let mut buf = Vec::<u8>::new();
-                ctx.dbg_print(&mut buf).unwrap();
-                eprintln!("{}", String::from_utf8(buf).unwrap());
-            }
-            let fake_fs = FakeFs::default();
-            if let Some(ifmt) = ifmt {
-                compile::run_llvm(
-                    &mut ctx,
-                    simulate_stdin_csv(ifmt, stdin, strat),
-                    fake_fs.clone(),
-                    llvm::Config {
-                        opt_level: CODEGEN_CONFIG.opt_level,
-                        num_workers: strat.num_workers(),
-                    },
-                    Default::default(),
-                )?;
-            } else {
-                with_reader!(sep_analysis, stdin, |reader| {
-                    compile::run_llvm(&mut ctx, reader, fake_fs.clone(), CODEGEN_CONFIG, Default::default())?;
-                });
-            }
-            let v = fake_fs.stdout.read_data();
-            match String::from_utf8(v) {
-                Ok(s) => Ok(s),
-                Err(e) => err!("program produced invalid unicode: {}", e),
-            }
-        }
-    }
-}
-
 pub(crate) fn run_cranelift(
     prog: &str,
     stdin: impl Into<String>,
@@ -292,15 +221,6 @@ pub(crate) fn bench_program(
     let stmt = parse_program(prog, &a, esc, strat)?;
     let (mut interp, stdout) = compile_program(&a, stmt, stdin, esc, strat)?;
     run_prog_nodebug(&mut interp, stdout)
-}
-
-pub(crate) fn program_compiles(prog: &str, allow_arbitrary: bool) -> Result<()> {
-    let a = Arena::default();
-    let esc = Escaper::Identity;
-    let stmt = parse_program(prog, &a, esc, ExecutionStrategy::Serial)?;
-    let mut ctx = cfg::ProgramContext::from_prog(&a, stmt, esc)?;
-    ctx.allow_arbitrary_commands = allow_arbitrary;
-    compile::context_compiles(&mut ctx)
 }
 
 pub(crate) fn used_fields(prog: &str) -> Result<FieldSet> {
@@ -480,25 +400,6 @@ mod tests {
                         Err(e) => panic!("failed to run program: {}", e),
                     }
                 }
-                #[cfg(feature = "llvm_backend")]
-                #[test]
-                fn llvm() {
-                    match run_llvm(
-                        $e,
-                        $in,
-                        Escaper::Identity,
-                        Some(InputFormat::CSV),
-                        ExecutionStrategy::$strat,
-                    ) {
-                        Ok(out) => assert_eq!(
-                            out,
-                            $out,
-                            "llvm=\n{}",
-                            dump_llvm($e, Escaper::Identity).expect("failed to dump llvm")
-                        ),
-                        Err(e) => panic!("{}", e),
-                    }
-                }
             }
         };
     }
@@ -557,17 +458,6 @@ mod tests {
                 fn cranelift() {
                     match run_cranelift($e, $inp, $esc, $csv, ExecutionStrategy::Serial) {
                         Ok(out) => assert_eq!(out, $out),
-                        Err(e) => panic!("{}", e),
-                    }
-                }
-
-                #[cfg(feature = "llvm_backend")]
-                #[test]
-                fn llvm() {
-                    match run_llvm($e, $inp, $esc, $csv, ExecutionStrategy::Serial) {
-                        Ok(out) => assert_eq!(
-                            out, $out,
-                            "llvm=\n{}", dump_llvm($e, $esc).expect("failed to dump llvm")),
                         Err(e) => panic!("{}", e),
                     }
                 }
@@ -647,6 +537,14 @@ mod tests {
         let p1 = r#"function one() { return 1; } { print $one(); }"#;
         let s1 = FieldSet::singleton(1);
         assert_eq!(s1, used_fields(p1).unwrap());
+
+        // Arguments flow into the parameters, arrays both ways.
+        let p2 = r#"function f(i) { return $i } { print f(3) }"#;
+        assert_eq!(FieldSet::singleton(3), used_fields(p2).unwrap());
+        let p3 = r#"function g(a) { return $a[1] } { m[1] = 2; print g(m) }"#;
+        assert!(used_fields(p3).unwrap().get(2));
+        let p4 = r#"function h(a) { a[1] = 4 } { h(m); print $m[1] }"#;
+        assert!(used_fields(p4).unwrap().get(4));
     }
 
     #[test]
@@ -704,6 +602,15 @@ mod tests {
     );
 
     test_program!(
+        print_concat_pieces,
+        r#"BEGIN { OFMT="%.2f"; CONVFMT="%.3f"; x = 3.14159; print x, x "", "a" x "b" 1e3 u, x;
+                   s = "0123456789abcdef"; print s ":" s ":" 7 }
+           { print $1 ":" ($1 = "z") ":" $1, $0 }"#,
+        "3.14 3.142 a3.142b1000 3.14\n0123456789abcdef:0123456789abcdef:7\nx:z:z z y\n",
+        @input "x y"
+    );
+
+    test_program!(
         map_join_points_1,
         r#"BEGIN { if (1) { m1[1]=3; y=m1; } else { m2[2]=5; y=m2}; print y[1], y[2]; }"#,
         "3 0\n"
@@ -731,9 +638,8 @@ mod tests {
     test_program!(
         basic_csv_render,
         r#"BEGIN { print "hi", "there"; print "comma,\"in field","and a\ttab"; }"#,
-r#"hi,there
-"comma,""in field","and a\ttab"
-"#,
+        // RFC 4180: a tab does not need quotes, quotes are doubled.
+        "hi,there\n\"comma,\"\"in field\",and a\ttab\n",
         @out_fmt Escaper::CSV
     );
 
@@ -797,8 +703,8 @@ it has one more line"#
 
     test_program_csv!(
         csv_no_escaping,
-        r#"function max(x, y) { return x<y?y:x; }
-        { m=max($2+0, m); }
+        r#"function max_of(x, y) { return x<y?y:x; }
+        { m=max_of($2+0, m); }
         END { print m; }"#,
           "3\n",
           @input "help,1\nsomeone,2\nout,3\n"
@@ -806,8 +712,8 @@ it has one more line"#
 
     test_program_csv!(
         csv_no_escaping_partial,
-        r#"function max(x, y) { return x<(y+0)?y:x; }
-        { m=max($2, m);}
+        r#"function max_of(x, y) { return x<(y+0)?y:x; }
+        { m=max_of($2, m);}
         END { print m; }"#,
           "3.5\n",
           @input "help,1\nsomeone,2\nout,3.5"
@@ -815,7 +721,8 @@ it has one more line"#
     test_program_csv!(
         csv_quote_escape,
         r#"{ print $2; }"#,
-          "1,2\t,3\"4\n",
+          // Backslashes are plain data in CSV; only "" is an escape.
+          "1,2\\t,3\"4\n",
           @input r#"help,"1,2\t,3""4",5"#
     );
     test_program_tsv!(
@@ -837,6 +744,42 @@ it has one more line"#
         r#"{ print join_csv(2, 5);}"#,
         concat!(r#""2,b","3,c","4,d","5,e""#, "\n"),
         @input "1,a 2,b 3,c 4,d 5,e"
+    );
+
+    // `print` and `print $0` write one CSV row: the record as read until a field is assigned,
+    // then each field escaped (even after `$0` was rebuilt by reading it).
+    test_program!(
+        csv_print_record_after_assign,
+        r#"{ print; print $0; $1 = "X,\"Y"; print; x = $0; print $0; NF = 3; print }"#,
+        concat!(
+            r#""a",b"#, "\n", r#""a",b"#, "\n",
+            r#""X,""Y",b"#, "\n", r#""X,""Y",b"#, "\n", r#""X,""Y",b,"#, "\n"
+        ),
+        @input r#""a",b"#, @types [], @out_fmt Escaper::CSV, @csv Some(InputFormat::CSV)
+    );
+
+    test_program!(
+        tsv_print_record_after_assign,
+        r#"{ $1 = "X\tY"; print; print $0; $0 = "p,q"; print }"#,
+        "X\\tY\tb\nX\\tY\tb\np\tq\n",
+        @input "a,b", @types [], @out_fmt Escaper::TSV, @csv Some(InputFormat::CSV)
+    );
+
+    // A CSV record printed as TSV (the format of `-o jsonl/md/table/parquet`) is split into its
+    // fields, not written as a single column.
+    test_program!(
+        csv_record_as_tsv_row,
+        r#"{ print; print $0 }"#,
+        "a b\tc\\nd\na b\tc\\nd\n",
+        @input "\"a b\",\"c\nd\"", @types [], @out_fmt Escaper::TSV, @csv Some(InputFormat::CSV)
+    );
+
+    // Whitespace-split text printed as CSV: one column per field.
+    test_program!(
+        text_record_as_csv_row,
+        r#"{ print }"#,
+        "a,\"b,c\"\n",
+        @input "a  b,c", @types [], @out_fmt Escaper::CSV, @csv None
     );
 
     test_program!(
@@ -1018,7 +961,40 @@ depth 0: k=1 v=99
         print log2("32");
         print exp(1);
         }"#,
-        "2\n2\n5\n2.718281828459045\n"
+        // print uses OFMT ("%.6g") for non-integral values.
+        "2\n2\n5\n2.71828\n"
+    );
+
+    test_program!(
+        round_digits,
+        r#"BEGIN {
+        print round(4.4), round(3.14159), round(-2.5);
+        print round(3.1415926, 2), round(3.14159, 0), round(-3.14159, 3);
+        print round(1234.5, -2), round(2.675, 2), round(1.005, 2);
+        print round("3.14159", 2), round("0x10"), round("abc", 2);
+        print round(1.5e300, 10) == 1.5e300, round(1.5e300, -400), round(0.1, 400);
+        print round(-log(0), -400), round(-log(0), 2), round(abs(log(-1)), 2);
+        }"#,
+        "4 3 -3\n3.14 3 -3.142\n1200 2.68 1\n3.14 16 0\n1 0 0.1\n+inf +inf +nan\n"
+    );
+
+    test_program!(
+        round_digits_fields,
+        r#"{ print round($1, $2) }"#,
+        "3.14\n",
+        @input "3.14159 2\n"
+    );
+
+    test_program!(
+        intdiv0_func,
+        r#"BEGIN {
+        print intdiv0(10, 3);
+        print intdiv0(10, 0);
+        print intdiv0(7, 3), intdiv0(-7, 3), intdiv0(7, -3);
+        print intdiv0("7.9", "3.9");
+        x = 0; print intdiv0(-5, x);
+        }"#,
+        "3\n0\n2 -2 -2\n2\n0\n"
     );
 
     test_program!(
@@ -1052,7 +1028,28 @@ depth 0: k=1 v=99
         z = 3 ? 5 : 0 ? 8 : 7
         print w, x, y, z
         }"#,
-        "1 0 1 5\n"
+        "0 0 1 5\n"
+    );
+
+    test_program!(
+        stdlib_failure_sets_errno,
+        r#" BEGIN {
+        d = digest("md5", "a"); print "[" ERRNO "]"
+        d = digest("nope", "a"); print ERRNO
+        ERRNO = ""; d = digest("nope", "a"); print ERRNO
+        ERRNO = ""; s = gensub(/a/, "b", 0, "aa"); print s, "[" ERRNO "]"
+        }"#,
+        "[]\ndigest: unsupported algorithm \"nope\"\ndigest: unsupported algorithm \"nope\"\nba []\n"
+    );
+
+    test_program!(
+        string_truthiness_matches_nullish,
+        r#" BEGIN {
+        z = "0.0"
+        if ("0.0") print "bad"; else print "F"
+        print !" 0", !"abc", !"", !"0x0", (z ? "T" : "F"), (z ?? "G")
+        }"#,
+        "F\n1 0 1 1 F G\n"
     );
 
     test_program!(
@@ -1137,7 +1134,8 @@ depth 0: k=1 v=99
         }"#,
         "0 1 2.5 4\n",
         @input "",
-        @types [ r0 :: Int, r1 :: Int, r2 :: Float, r3 :: Int, m :: MapIntInt  ]
+        // `length(a) + b` adds two non-constant values, computed in floating point.
+        @types [ r0 :: Float, r1 :: Float, r2 :: Float, r3 :: Float, m :: MapIntInt  ]
     );
 
     test_program!(
@@ -1281,6 +1279,27 @@ this as well"#
         "5 5 2\n0 0 -1\n"
     );
 
+    test_program!(
+        ignorecase,
+        r#"BEGIN {
+        print ("ABC" ~ /abc/)
+        IGNORECASE = 1
+        print ("ABC" ~ /abc/), match("xxABC", /b+c/), RSTART, RLENGTH
+        s = "FooBARfoo"; n = gsub(/foo/, "x", s); print n, s
+        # A single-character separator is literal and keeps its case, as in gawk.
+        print split("aXbxc", a, "x"), split("aXbxc", a, "[x]")
+        # A single-character regex literal is a regex, and ignores case.
+        print split("aXbxc", a, /x/), split("a.b", a, /./), split("a/b", a, /\//)
+        # String comparisons and index() ignore case too.
+        print ("ABC" == "abc"), ("ABC" != "abc"), ("abc" < "ABD"), ("B" > "a"), ("ÉTÉ" == "été")
+        print index("ABC", "b"), index("xxÉTÉ", "été"), index("ABC", "z")
+        switch ("ABC") { case "abc": print "case"; break; default: print "default" }
+        IGNORECASE = 0
+        print ("ABC" ~ /abc/), ("ABC" == "abc"), index("ABC", "b"), split("aXbxc", a, /x/)
+        }"#,
+        "0\n1 4 4 2\n2 xBARx\n2 3\n3 4 2\n1 0 1 1 1\n2 3 0\ncase\n0 0 0 2\n"
+    );
+
     test_program!(degenerate_map, r#"BEGIN { print m[1]; }"#, "\n");
 
     test_program!(
@@ -1323,13 +1342,28 @@ this as well"#
         r#"BEGIN {
         print xor(1,3);
         print or(1, 3);
-        print compl(-2);
+        print compl(1);
         print lshift(1, 8);
         print rshift(256, 8);
-        print rshift(-1, 62);
+        print rshift(5, 1);
         print rshiftl(-1, 62);
         }"#,
-        "2\n3\n1\n256\n1\n-1\n3\n"
+        "2\n3\n18014398509481982\n256\n1\n2\n3\n"
+    );
+
+    test_program!(
+        bitwise_large_values,
+        r#"BEGIN {
+        print and(2^63, 1), and(1 + 2^62, 2^62 + 2^63) == 2^62, lshift(1, 62);
+        print lshift(1, 64), rshiftl(-1, 64), rshift(8, 64), lshift(1, 100), rshift(1, 100);
+        n = 64; x = 1;
+        print lshift(x, n), rshift(x, n), rshiftl(-x, n);
+        print compl(0), compl(1.5), compl(2^53), compl(2^54), compl(lshift(1, 63));
+        print and(lshift(1, 63), 1), and(-0, 1), and(lshift(3, 62), lshift(1, 62)) == 2^62;
+        }"#,
+        "0 1 4611686018427387904\n0 0 0 0 0\n0 0 0\n\
+         9007199254740991 18014398509481982 9007199254740991 9007199254740991 9007199254740991\n\
+         0 0 1\n"
     );
 
     test_program!(
@@ -1385,6 +1419,20 @@ this as well"#
         print y, z, 0XFea6, -0x63abc, hex("0xFFww"), hex("DEADBEEF");
     }"#,
         "125 126 65190 -408252 255 3735928559\n"
+    );
+
+    test_program!(
+        binary_octal_literals,
+        r#"BEGIN {
+        local n = 0b101010
+        print(n)
+        local m = 0o52
+        print m, 0B1111_0000, 0O777, -0b11, 0b1 + 0o7, 0b11 * 2
+        print strtonum("0b101010"), strtonum("0o52"), strtonum("0B11"), strtonum("0O17"), strtonum("017"), strtonum("-0b1")
+        for (i in 0b1..0b11) printf "%d ", i
+        print ""
+    }"#,
+        "42\n42 240 511 -3 8 6\n42 42 3 15 15 0\n1 2 \n"
     );
 
     test_program!(
@@ -1455,6 +1503,94 @@ this as well"#
         @input "aboba\n"
     );
 
+    test_program!(
+        fstring_vars,
+        r#"BEGIN { name = "world"; n = 3; print f"Hello, {name}! n={ n } {{x}} {x+1} {}" }"#,
+        "Hello, world! n=3 {x} 1 {}\n"
+    );
+
+    test_program!(
+        fstring_exprs,
+        r#"BEGIN { a["k"] = 7; x = 2; print f"{x * 3 + 1}|{toupper(\"ab\")}|{a[\"k\"]}|{x > 1 ? \"big\" : \"small\"}|{length(\"}{\")}" }"#,
+        "7|AB|7|big|2\n"
+    );
+
+    test_program!(
+        fstring_format_spec,
+        r#"BEGIN { p = 3.14159; n = 42; s = "ab"; print f"[{p:.2f}][{n:5d}][{n:<5}][{s:>4}][{n:05}][{s:*^6}][{n:x}][{n:+d}][{0.256:.1%}][{s:-<4}][{p:8.3e}][{\"hello\":.2}]" }"#,
+        "[3.14][   42][42   ][  ab][00042][**ab**][2a][+42][25.6%][ab--][3.142e+00][he]\n"
+    );
+
+    test_program!(
+        fstring_grouping,
+        r#"BEGIN { n = 1234567; p = -1234567.891; print f"[{n:,}][{n:_}][{p:,.2f}][{n:>12,d}][{1234:08,}][{p:_.1f}][{0.12345:,.1%}][{123:,}][{\"ab\":,}][{n:+,d}][{n:*^13,}]" }"#,
+        "[1,234,567][1_234_567][-1,234,567.89][   1,234,567][0,001,234][-1_234_567.9][12.3%][123][ab][+1,234,567][**1,234,567**]\n"
+    );
+
+    test_program!(
+        fstring_record_exprs,
+        r#"{ print f"{NR+1}: {$1 * 2:6.1f} {$NF:>3}" }"#,
+        "2:    3.0   c\n",
+        @input "1.5 b c\n"
+    );
+
+    test_program!(
+        fstring_fields,
+        r#"{ print f"{$1}-{$NF} NR={NR}\t\"{$0}\"" }"#,
+        "a-c NR=1\t\"a b c\"\n",
+        @input "a b c\n"
+    );
+
+    test_program!(
+        fstring_is_string,
+        r#"BEGIN { x = 5; y = f"{x}"; print length(y), f"" "z", f"plain" }"#,
+        "1 z plain\n"
+    );
+
+    // `abs`/`ceil`/`floor` are native instructions in the Cranelift backend; check the IEEE 754
+    // edge cases against the bytecode interpreter.
+    test_program!(
+        abs_ceil_floor_edge_cases,
+        r#"BEGIN {
+    nan = abs(log(-1)); inf = -log(0)  # abs: the sign of log(-1)'s NaN is platform-dependent
+    print abs(-0.0), floor(-0.5), ceil(-0.5), (atan2(0, ceil(-0.5)) > 3), (atan2(0, abs(-0.0)) > 3)
+    print abs(-2.5), floor(-1.5), ceil(-1.5), floor(2.5), ceil(2.5)
+    print abs(nan), floor(nan), ceil(nan), abs(-inf), floor(-inf), ceil(inf)
+}"#,
+        "0 -1 0 1 0\n2.5 -2 -1 2 3\n+nan +nan +nan +inf -inf +inf\n"
+    );
+
+    // Comparisons used as values and as branch conditions, including NaN (ordered comparisons).
+    test_program!(
+        compare_as_value_and_branch,
+        r#"BEGIN {
+    nan = log(-1)
+    x = (5 > 3); y = (1.5 >= 2); print x, y, x + y + (nan == nan) + (nan < 1)
+    if (nan < 1) print "bad"; else print "ok"
+    if (!(2 > 1)) print "bad"; else print "ok"
+    n = 0; for (i = 0; i < 10; i++) if (i % 3 == 0) n++
+    w = 0; while (w < 5) w++
+    a["x"]; a["y"]; a["z"]; c = 0; for (k in a) c++
+    print n, w, c
+}"#,
+        "1 0 1\nok\nok\n4 5 3\n"
+    );
+
+    // min/max take any number of items (2 or more), compared together: as numbers if all are
+    // numeric, otherwise as strings. An empty string is an item like any other.
+    test_program!(
+        min_max_variadic,
+        r#"BEGIN {
+    print min(3, 1), max(3, 1), min(3, 1, 2), max(3, 1, 2)
+    print min(4, 2, 8, 1, 5), max(4, 2, 8, 1, 5), max(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    print max("A", "B", "c", "d", "e"), min("b", "c", "a", "d")
+    print min(10, 9, "x", 2), max(10, 9, "x", 2)
+    print "[" min("b", "a", "") "]", "[" max("", "a", "b", "") "]"
+    x = -1.5; print min(x, 0, x + 1, 2), max(x, -2, -3, -4)
+}"#,
+        "1 3 1 3\n1 8 11\ne a\n10 x\n[] [b]\n-1.5 -1.5\n"
+    );
+
     test_program!(map_global_var, r#"
 BEGIN {
 	unused_string_map["a"] = "abc"
@@ -1477,7 +1613,7 @@ function do_something(v) {
 mod bench {
     extern crate test;
     use super::*;
-    use test::{black_box, Bencher};
+    use test::{Bencher, black_box};
 
     // TODO if we ever want to benchmark stdin, the program_only benchmarks here will not work,
     // because "reset" does not work on stdin today.
@@ -1515,28 +1651,11 @@ mod bench {
                         });
                     }
                 }
-
-                #[cfg(feature = "llvm_backend")]
-                mod llvm {
-                    use super::*;
-                    #[bench]
-                    fn end_to_end(b: &mut Bencher) {
-                        b.iter(|| {
-                            black_box(run_llvm($e, $inp, Escaper::Identity, None, ExecutionStrategy::Serial).unwrap());
-                        });
-                    }
-                    #[bench]
-                    fn compile_only(b: &mut Bencher) {
-                        b.iter(|| {
-                            black_box(compile_llvm($e, Escaper::Identity).unwrap());
-                        });
-                    }
-                }
             }
         };
     }
 
-    // Looks to be memory corruption somewhere in this benchmark. Inspect the llvm output
+    // Looks to be memory corruption somewhere in this benchmark.
     bench_program!(
         str_movs_split,
         r#"END {

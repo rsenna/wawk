@@ -6,8 +6,8 @@ use crate::compile::{HighLevel, Ty};
 
 use hashbrown::{HashMap, HashSet};
 use petgraph::{
-    visit::{Dfs, EdgeRef},
     Direction,
+    visit::{Dfs, EdgeRef},
 };
 
 use std::convert::TryFrom;
@@ -137,8 +137,8 @@ pub(crate) enum Key {
 }
 
 impl<T> From<&Reg<T>> for Key
-    where
-        Reg<T>: Accum,
+where
+    Reg<T>: Accum,
 {
     fn from(r: &Reg<T>) -> Key {
         let (reg, ty) = r.reflect();
@@ -181,7 +181,31 @@ pub(crate) mod boilerplate {
                     f(Key::Reg(*reg, *ty), Some(Key::Reg(*pred_reg, *ty)));
                 }
             }
-            DropIter(..) => {}
+            DropIter(..) | Loc(_) => {}
+        }
+    }
+
+    /// The flow of a call's arguments into the parameters of the function (`params`, the
+    /// parameter registers of each function): scalars flow into the parameters, and arrays,
+    /// passed by reference, share their keys and values both ways.
+    pub(crate) fn visit_call_params(
+        inst: &HighLevel,
+        params: &[crate::cfg::SmallVec<(NumTy, Ty)>],
+        mut f: impl FnMut(/*dst*/ Key, /*src*/ Key),
+    ) {
+        if let HighLevel::Call { func_id, args, .. } = inst {
+            for (&(arg, arg_ty), &(param, ty)) in args.iter().zip(params[*func_id as usize].iter())
+            {
+                debug_assert_eq!(arg_ty, ty);
+                if ty.is_array() {
+                    for key in [Key::MapKey, Key::MapVal] {
+                        f(key(param, ty), key(arg, ty));
+                        f(key(arg, ty), key(param, ty));
+                    }
+                } else {
+                    f(Key::Reg(param, ty), Key::Reg(arg, ty));
+                }
+            }
         }
     }
 
@@ -209,7 +233,21 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(default_value.into()));
             }
             LocalIp(dst) => f(dst.into(), None),
-            Systime(dst) => f(dst.into(), None),
+            Systime(dst) | SystimeMs(dst) => f(dst.into(), None),
+            Text(_, dst, a, b, c) => {
+                f(dst.into(), Some(a.into()));
+                f(dst.into(), Some(b.into()));
+                f(dst.into(), Some(c.into()));
+            }
+            Ord(dst, s) => f(dst.into(), Some(s.into())),
+            Bar(dst, x, min, max, width) => {
+                f(dst.into(), Some(x.into()));
+                f(dst.into(), Some(min.into()));
+                f(dst.into(), Some(max.into()));
+                f(dst.into(), Some(width.into()));
+            }
+            Exiting(dst) => f(dst.into(), None),
+            TryScope(dst, _) => f(dst.into(), None),
             Encode(dst, format, text) => {
                 f(dst.into(), Some(format.into()));
                 f(dst.into(), Some(text.into()));
@@ -224,6 +262,10 @@ pub(crate) mod boilerplate {
             }
             Escape(dst, format, text) => {
                 f(dst.into(), Some(format.into()));
+                f(dst.into(), Some(text.into()));
+            }
+            Color(dst, spec, text) => {
+                f(dst.into(), Some(spec.into()));
                 f(dst.into(), Some(text.into()));
             }
             Hmac(dst, algorithm, key, text) => {
@@ -250,20 +292,72 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(encrypted_text.into()));
                 f(dst.into(), Some(key.into()));
             }
-            Strftime(dst, format, timestamp) => {
+            Strftime(dst, format, timestamp, flags, tz) => {
                 f(dst.into(), Some(format.into()));
                 f(dst.into(), Some(timestamp.into()));
+                f(dst.into(), Some(flags.into()));
+                f(dst.into(), Some(tz.into()));
             }
-            Mktime(dst, date_time_text, timezone) => {
+            Mktime(dst, date_time_text, utc, timezone) => {
                 f(dst.into(), Some(date_time_text.into()));
+                f(dst.into(), Some(utc.into()));
                 f(dst.into(), Some(timezone.into()));
             }
             Duration(dst, expr) => {
                 f(dst.into(), Some(expr.into()));
             }
+            Strptime(dst, text, format, timezone) => {
+                f(dst.into(), Some(text.into()));
+                f(dst.into(), Some(format.into()));
+                f(dst.into(), Some(timezone.into()));
+            }
+            UuidExtractTimestamp(dst, id, epoch_ms) => {
+                f(dst.into(), Some(id.into()));
+                f(dst.into(), Some(epoch_ms.into()));
+            }
+            DateAdd(dst, timestamp, n, unit) => {
+                f(dst.into(), Some(timestamp.into()));
+                f(dst.into(), Some(n.into()));
+                f(dst.into(), Some(unit.into()));
+            }
+            DateAddStr(dst, date_time_text, n, unit) => {
+                f(dst.into(), Some(date_time_text.into()));
+                f(dst.into(), Some(n.into()));
+                f(dst.into(), Some(unit.into()));
+            }
+            DateDiff(dst, unit, start, end) => {
+                f(dst.into(), Some(unit.into()));
+                f(dst.into(), Some(start.into()));
+                f(dst.into(), Some(end.into()));
+            }
+            DateDiffStr(dst, unit, start, end) => {
+                f(dst.into(), Some(unit.into()));
+                f(dst.into(), Some(start.into()));
+                f(dst.into(), Some(end.into()));
+            }
+            DateTrunc(dst, unit, timestamp) => {
+                f(dst.into(), Some(unit.into()));
+                f(dst.into(), Some(timestamp.into()));
+            }
+            DateTruncStr(dst, unit, date_time_text) => {
+                f(dst.into(), Some(unit.into()));
+                f(dst.into(), Some(date_time_text.into()));
+            }
+            ToIso8601(dst, timestamp) => f(dst.into(), Some(timestamp.into())),
+            ToIso8601Str(dst, date_time_text) => f(dst.into(), Some(date_time_text.into())),
             MkBool(dst, text) => f(dst.into(), Some(text.into())),
             MkPassword(dst, len) => f(dst.into(), Some(len.into())),
             Fend(dst, src) => f(dst.into(), Some(src.into())),
+            Decimal(_, dst, a, b, c, d) => {
+                f(dst.into(), Some(a.into()));
+                f(dst.into(), Some(b.into()));
+                f(dst.into(), Some(c.into()));
+                f(dst.into(), Some(d.into()));
+            }
+            DecCmp(dst, a, b) => {
+                f(dst.into(), Some(a.into()));
+                f(dst.into(), Some(b.into()));
+            }
             MapStrIntEval(dst, formula, context) => {
                 f(dst.into(), Some(formula.into()));
                 f(dst.into(), Some(context.into()));
@@ -284,6 +378,11 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(src.into()));
                 f(dst.into(), Some(pair_sep.into()));
                 f(dst.into(), Some(kv_sep.into()));
+            }
+            Grok(dst, text, pattern, defs) => {
+                f(dst.into(), Some(text.into()));
+                f(dst.into(), Some(pattern.into()));
+                f(dst.into(), Some(defs.into()));
             }
             Record(dst, src) => {
                 f(dst.into(), Some(src.into()));
@@ -307,7 +406,7 @@ pub(crate) mod boilerplate {
             }
             Variant(dst, text) => f(dst.into(), Some(text.into())),
             Func(dst, text) => f(dst.into(), Some(text.into())),
-            FromJson(dst, src) => f(dst.into(), Some(src.into())),
+            FromJson(dst, src) | JsonFlatten(dst, src) => f(dst.into(), Some(src.into())),
             MapIntIntToJson(dst, arr) => f(dst.into(), Some(arr.into())),
             MapIntFloatToJson(dst, arr) => f(dst.into(), Some(arr.into())),
             MapIntStrToJson(dst, arr) => f(dst.into(), Some(arr.into())),
@@ -321,6 +420,19 @@ pub(crate) mod boilerplate {
             JsonValue(dst, json_text, json_path) => {
                 f(dst.into(), Some(json_text.into()));
                 f(dst.into(), Some(json_path.into()));
+            }
+            JsonHas(dst, json_text, key) => {
+                f(dst.into(), Some(json_text.into()));
+                f(dst.into(), Some(key.into()));
+            }
+            JsonGet(dst, json_text, key) | JsonDel(dst, json_text, key) => {
+                f(dst.into(), Some(json_text.into()));
+                f(dst.into(), Some(key.into()));
+            }
+            JsonSet(dst, json_text, key, value) => {
+                f(dst.into(), Some(json_text.into()));
+                f(dst.into(), Some(key.into()));
+                f(dst.into(), Some(value.into()));
             }
             JsonQuery(dst, json_text, json_path) => {
                 f(dst.into(), Some(json_text.into()));
@@ -352,18 +464,6 @@ pub(crate) mod boilerplate {
             DumpInt(_num) => {},
             DumpFloat(_num) => {},
             DumpNull() => {}
-            MapIntIntAsort(dst, arr, target) => {
-                f(dst.into(), Some(arr.into()));
-                f(dst.into(), Some(target.into()));
-            }
-            MapIntFloatAsort(dst, arr, target) => {
-                f(dst.into(), Some(arr.into()));
-                f(dst.into(), Some(target.into()));
-            },
-            MapIntStrAsort(dst, arr, target) => {
-                f(dst.into(), Some(arr.into()));
-                f(dst.into(), Some(target.into()));
-            },
             MapIntIntJoin(dst, arr, sep) => {
                 f(dst.into(), Some(arr.into()));
                 f(dst.into(), Some(sep.into()));
@@ -394,9 +494,6 @@ pub(crate) mod boilerplate {
             MapIntFloatSum(dst, arr) => {
                 f(dst.into(), Some(arr.into()));
             }
-            MapIntIntMean(dst, arr) => {
-                f(dst.into(), Some(arr.into()));
-            }
             MapIntFloatMean(dst, arr) => {
                 f(dst.into(), Some(arr.into()));
             }
@@ -421,7 +518,7 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(text.into()));
                 f(dst.into(), Some(template.into()));
             }
-            Strtonum(dst, text) => {
+            Strtonum(dst, text) | AwkStrtonum(dst, text, _) => {
                 f(dst.into(), Some(text.into()));
             }
             StartsWith(dst, text, prefix) => {
@@ -435,6 +532,10 @@ pub(crate) mod boilerplate {
             TextContains(dst, text, child) => {
                 f(dst.into(), Some(text.into()));
                 f(dst.into(), Some(child.into()));
+            }
+            EqIgnoreCase(dst, left, right) => {
+                f(dst.into(), Some(left.into()));
+                f(dst.into(), Some(right.into()));
             }
             FormatBytes(dst, size) => {
                 f(dst.into(), Some(size.into()));
@@ -460,6 +561,9 @@ pub(crate) mod boilerplate {
             TitleCase(dst, text) => {
                 f(dst.into(), Some(text.into()));
             }
+            PascalCase(dst, text) => {
+                f(dst.into(), Some(text.into()));
+            }
             Figlet(dst, text) => {
                 f(dst.into(), Some(text.into()));
             }
@@ -482,10 +586,14 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(text1.into()));
                 f(dst.into(), Some(text2.into()));
             }
+            Similar(dst, text1, text2) => {
+                f(dst.into(), Some(text1.into()));
+                f(dst.into(), Some(text2.into()));
+            }
             Mask(dst, text) => {
                 f(dst.into(), Some(text.into()));
             }
-            Repeat(dst, text, n) => {
+            Repeat(dst, text, n) | Wrap(dst, text, n) => {
                 f(dst.into(), Some(text.into()));
                 f(dst.into(), Some(n.into()));
             }
@@ -530,9 +638,7 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(body.into()));
                 f(dst.into(), Some(headers.into()));
             }
-            SendMail( _from, _to, _subject, _body) => {
-            }
-            SmtpSend(_url, _from, _to, _subject, _body) => {
+            SendMail(_from, _to, _subject, _body, _url) => {
             }
             S3Get(dst, bucket, object_name) => {
                 f(dst.into(), Some(bucket.into()));
@@ -569,37 +675,35 @@ pub(crate) mod boilerplate {
             }
             LogError( _message) => {
             }
-            SqliteQuery(dst, db_path, sql) => {
+            SqliteQuery(dst, db_path, sql, params) => {
                 f(dst.into(), Some(db_path.into()));
                 f(dst.into(), Some(sql.into()));
+                f(dst.into(), Some(params.into()));
             }
-            SqliteExecute(dst, db_path, sql) => {
+            SqliteExecute(dst, db_path, sql, params) => {
                 f(dst.into(), Some(db_path.into()));
                 f(dst.into(), Some(sql.into()));
+                f(dst.into(), Some(params.into()));
             }
-            LibsqlQuery(dst, db_path, sql) => {
-                f(dst.into(), Some(db_path.into()));
-                f(dst.into(), Some(sql.into()));
-            }
-            LibsqlExecute(dst, db_path, sql) => {
-                f(dst.into(), Some(db_path.into()));
-                f(dst.into(), Some(sql.into()));
-            }
-            MysqlQuery(dst, db_url, sql) => {
+            MysqlQuery(dst, db_url, sql, params) => {
                 f(dst.into(), Some(db_url.into()));
                 f(dst.into(), Some(sql.into()));
+                f(dst.into(), Some(params.into()));
             }
-            MysqlExecute(dst, db_url, sql) => {
+            MysqlExecute(dst, db_url, sql, params) => {
                 f(dst.into(), Some(db_url.into()));
                 f(dst.into(), Some(sql.into()));
+                f(dst.into(), Some(params.into()));
             }
-            PgQuery(dst, db_url, sql) => {
+            PgQuery(dst, db_url, sql, params) => {
                 f(dst.into(), Some(db_url.into()));
                 f(dst.into(), Some(sql.into()));
+                f(dst.into(), Some(params.into()));
             }
-            PgExecute(dst, db_url, sql) => {
+            PgExecute(dst, db_url, sql, params) => {
                 f(dst.into(), Some(db_url.into()));
                 f(dst.into(), Some(sql.into()));
+                f(dst.into(), Some(params.into()));
             }
             Publish( _namespace, _body) => {
             }
@@ -613,19 +717,79 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(item.into()));
                 f(dst.into(), Some(group.into()));
             }
+            Jev(dst, record, instructions, threshold) => {
+                f(dst.into(), Some(record.into()));
+                f(dst.into(), Some(instructions.into()));
+                f(dst.into(), Some(threshold.into()));
+            }
+            JevProb(dst, record, instructions) => {
+                f(dst.into(), Some(record.into()));
+                f(dst.into(), Some(instructions.into()));
+            }
+            JevChoice(dst, record, instructions, options) => {
+                f(dst.into(), Some(record.into()));
+                f(dst.into(), Some(instructions.into()));
+                f(dst.into(), Some(options.into()));
+            }
+            JevScore(dst, record, instructions, levels) => {
+                f(dst.into(), Some(record.into()));
+                f(dst.into(), Some(instructions.into()));
+                f(dst.into(), Some(levels.into()));
+            }
             Fake(dst, data, locale) => {
                 f(dst.into(), Some(data.into()));
                 f(dst.into(), Some(locale.into()));
             }
-            Max(dst, first, second, third) => {
-                f(dst.into(), Some(first.into()));
-                f(dst.into(), Some(second.into()));
-                f(dst.into(), Some(third.into()));
+            Max(dst, args) | Min(dst, args) => {
+                for x in args {
+                    f(dst.into(), Some(x.into()));
+                }
             }
-            Min(dst, first, second, third) => {
-                f(dst.into(), Some(first.into()));
-                f(dst.into(), Some(second.into()));
-                f(dst.into(), Some(third.into()));
+            DfStr(_, dst, args) => {
+                f(dst.into(), None);
+                for x in args {
+                    f(dst.into(), Some(x.into()));
+                }
+            }
+            DfInt(_, dst, args) => {
+                f(dst.into(), None);
+                for x in args {
+                    f(dst.into(), Some(x.into()));
+                }
+            }
+            DfColumns(dst, d, arr) => {
+                f(dst.into(), Some(d.into()));
+                let (arr_reg, arr_ty) = arr.reflect();
+                f(Key::MapKey(arr_reg, arr_ty), None);
+                f(Key::MapVal(arr_reg, arr_ty), Some(d.into()));
+            }
+            DfCol(dst, d, col, arr) => {
+                f(dst.into(), Some(d.into()));
+                f(dst.into(), Some(col.into()));
+                let (arr_reg, arr_ty) = arr.reflect();
+                f(Key::MapKey(arr_reg, arr_ty), None);
+                f(Key::MapVal(arr_reg, arr_ty), Some(d.into()));
+                f(Key::MapVal(arr_reg, arr_ty), Some(col.into()));
+            }
+            DfRow(dst, d, row, arr) => {
+                f(dst.into(), Some(d.into()));
+                f(dst.into(), Some(row.into()));
+                let (arr_reg, arr_ty) = arr.reflect();
+                f(Key::MapKey(arr_reg, arr_ty), None);
+                f(Key::MapVal(arr_reg, arr_ty), Some(d.into()));
+                f(Key::MapVal(arr_reg, arr_ty), Some(row.into()));
+            }
+            DfToMap(dst, d, key, val, arr) => {
+                f(dst.into(), Some(d.into()));
+                f(dst.into(), Some(key.into()));
+                f(dst.into(), Some(val.into()));
+                let (arr_reg, arr_ty) = arr.reflect();
+                f(Key::MapKey(arr_reg, arr_ty), None);
+                f(Key::MapVal(arr_reg, arr_ty), Some(d.into()));
+            }
+            DfFromArray(dst, arr, names) => {
+                f(dst.into(), Some(arr.into()));
+                f(dst.into(), Some(names.into()));
             }
             Seq(dst, start, step, end) => {
                 f(dst.into(), Some(start.into()));
@@ -636,12 +800,19 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(src.into()));
                 f(dst.into(), Some(param.into()));
             }
+            UniqInt(dst, src, param) => {
+                f(dst.into(), Some(src.into()));
+                f(dst.into(), Some(param.into()));
+            }
+            UniqFloat(dst, src, param) => {
+                f(dst.into(), Some(src.into()));
+                f(dst.into(), Some(param.into()));
+            }
             TypeOfArray(_dst) => {
             }
             TypeOfNumber(_dst) => {
             }
-            TypeOfString(_dst) => {
-            }
+            TypeOfString(dst, src, _) => f(dst.into(), Some(src.into())),
             TypeOfUnassigned(_dst) => {
             }
             IsArrayTrue(_dst) => {
@@ -662,9 +833,10 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(format.into()));
                 f(dst.into(), Some(text.into()));
             }
+            IsNull(dst, text) => f(dst.into(), Some(text.into())),
             IntToFloat(dst, src) => f(dst.into(), Some(src.into())),
-            FloatToStr(dst, src) => f(dst.into(), Some(src.into())),
-            FloatToInt(dst, src) => f(dst.into(), Some(src.into())),
+            FloatToStr(dst, src) | FloatToStrOfmt(dst, src) | FloatToStrExact(dst, src) => f(dst.into(), Some(src.into())),
+            FloatToInt(dst, src) | FloatToBits(dst, src) => f(dst.into(), Some(src.into())),
             StrToFloat(dst, src) => f(dst.into(), Some(src.into())),
             Strlen(dst, s) => f(dst.into(), Some(s.into())),
             LenStr(dst, src) | StrToInt(dst, src) | HexStrToInt(dst, src) => f(dst.into(), Some(src.into())),
@@ -697,7 +869,7 @@ pub(crate) mod boilerplate {
             }
             Not(dst, src) | NegInt(dst, src) | Int1(_, dst, src) => f(dst.into(), Some(src.into())),
             NegFloat(dst, src) | Float1(_, dst, src) => f(dst.into(), Some(src.into())),
-            NotStr(dst, src) => f(dst.into(), Some(src.into())),
+            NotStr(dst, src, _) => f(dst.into(), Some(src.into())),
             Rand(dst) => f(dst.into(), Some(Key::Rng)),
             Srand(old, new) => {
                 f(old.into(), Some(Key::Rng));
@@ -708,11 +880,13 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(x.into()));
                 f(dst.into(), Some(y.into()));
             }
+            ConcatN(dst, args) => {
+                for x in args {
+                    f(dst.into(), Some(x.into()));
+                }
+            }
             StartsWithConst(dst, x, _) => f(dst.into(), Some(x.into())),
 
-            // NB: this assumes that regexes that have been constant-folded are not tainted by
-            // user-input. That is certainly true today, but any kind of dynamic simplification or
-            // inlining could change that.
             MatchConst(dst, x, _) | IsMatchConst(dst, x, _) => f(dst.into(), Some(x.into())),
             IsMatch(dst, x, y) | Match(dst, x, y)
             | SubstrIndex(dst, x, y) | SubstrLastIndex(dst, x, y) => {
@@ -727,6 +901,15 @@ pub(crate) mod boilerplate {
             }
             GenSubDynamic(dst, pat, s, how, in_s) => {
                 f(dst.into(), Some(pat.into()));
+                f(dst.into(), Some(s.into()));
+                f(dst.into(), Some(how.into()));
+                f(dst.into(), Some(in_s.into()));
+            }
+            GSubConst(dst, _, y, dstin) | SubConst(dst, _, y, dstin) => {
+                f(dst.into(), Some(y.into()));
+                f(dstin.into(), Some(y.into()));
+            }
+            GenSubConst(dst, _, s, how, in_s) => {
                 f(dst.into(), Some(s.into()));
                 f(dst.into(), Some(how.into()));
                 f(dst.into(), Some(in_s.into()));
@@ -764,6 +947,14 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(x.into()));
                 f(dst.into(), Some(y.into()));
             }
+            CmpStr { dst, l, r, .. } => {
+                f(dst.into(), Some(l.into()));
+                f(dst.into(), Some(r.into()));
+            }
+            CmpStrNum { dst, s, n, .. } => {
+                f(dst.into(), Some(s.into()));
+                f(dst.into(), Some(n.into()));
+            }
             LTStr(dst, x, y)
             | GTStr(dst, x, y)
             | LTEStr(dst, x, y)
@@ -772,7 +963,7 @@ pub(crate) mod boilerplate {
                 f(dst.into(), Some(x.into()));
                 f(dst.into(), Some(y.into()));
             }
-            GetColumn(dst, _) => f(dst.into(), None),
+            GetColumn(dst, _) | RecordCSV(dst) | RecordTSV(dst) => f(dst.into(), None),
             JoinTSV(dst, start, end) | JoinCSV(dst, start, end) => {
                 f(dst.into(), Some(start.into()));
                 f(dst.into(), Some(end.into()));
@@ -802,15 +993,61 @@ pub(crate) mod boilerplate {
                 f(dst1.into(), Some(src2.into()));
                 f(dst2.into(), Some(src1.into()));
                 f(dst2.into(), Some(src2.into()));
+                let (dst2_reg, dst2_ty) = dst2.reflect();
+                debug_assert!(dst2_ty.is_array());
+                f(Key::MapKey(dst2_reg, dst2_ty), None);
+                f(Key::MapVal(dst2_reg, dst2_ty), Some(src1.into()));
+                f(Key::MapVal(dst2_reg, dst2_ty), Some(src2.into()));
             }
-            Sprintf { dst, fmt, args } => {
+            SplitIntConst(dst1, src1, dst2, _) => {
+                f(dst1.into(), Some(src1.into()));
+                let (dst2_reg, dst2_ty) = dst2.reflect();
+                debug_assert!(dst2_ty.is_array());
+                f(Key::MapVal(dst2_reg, dst2_ty), Some(src1.into()));
+            }
+            SplitStrConst(dst1, src1, dst2, _) => {
+                f(dst1.into(), Some(src1.into()));
+                f(dst2.into(), Some(src1.into()));
+                let (dst2_reg, dst2_ty) = dst2.reflect();
+                debug_assert!(dst2_ty.is_array());
+                f(Key::MapKey(dst2_reg, dst2_ty), None);
+                f(Key::MapVal(dst2_reg, dst2_ty), Some(src1.into()));
+            }
+            SplitSeps { res, to_split, arr_ty, arr, pat, seps_ty, seps, .. } => {
+                f(res.into(), Some(to_split.into()));
+                f(res.into(), Some(pat.into()));
+                for (map, map_ty) in [(*arr, *arr_ty), (*seps, *seps_ty)] {
+                    f(Key::MapKey(map, map_ty), None);
+                    f(Key::MapVal(map, map_ty), Some(to_split.into()));
+                    f(Key::MapVal(map, map_ty), Some(pat.into()));
+                }
+            }
+            MatchArrStr(res, s, pat, arr, subsep) => {
+                f(res.into(), Some(s.into()));
+                f(res.into(), Some(pat.into()));
+                f(arr.into(), Some(s.into()));
+                f(arr.into(), Some(pat.into()));
+                f(arr.into(), Some(subsep.into()));
+                let (arr_reg, arr_ty) = arr.reflect();
+                debug_assert!(arr_ty.is_array());
+                f(Key::MapKey(arr_reg, arr_ty), None);
+                f(Key::MapVal(arr_reg, arr_ty), Some(s.into()));
+                f(Key::MapVal(arr_reg, arr_ty), Some(pat.into()));
+                f(Key::MapVal(arr_reg, arr_ty), Some(subsep.into()));
+            }
+            Sprintf { dst, fmt, args, .. } => {
                 f(dst.into(), Some(fmt.into()));
                 for (reg, ty) in args.iter() {
                     f(dst.into(), Some(Key::Reg(*reg, *ty)));
                 }
             }
             RunCmd(dst, _) => f(dst.into(), None),
-            RunCmd2(dst, command_line) => f(dst.into(), Some(command_line.into())),
+            Close(dst, _) | Fflush(dst, _) => f(dst.into(), None),
+            RunCmd2(dst, command_line) => {
+                let (reg, ty) = dst.reflect();
+                f(Key::MapKey(reg, ty), Some(command_line.into()));
+                f(Key::MapVal(reg, ty), Some(command_line.into()));
+            }
             Lookup {
                 map_ty,
                 dst,
@@ -824,6 +1061,39 @@ pub(crate) mod boilerplate {
                 f(Key::Reg(*dst, map_ty.val().unwrap()), Some(Key::MapVal(*map, *map_ty)))
             }
             Len { map_ty, dst, map } => f(Key::Reg(*dst, Ty::Int), Some(Key::Reg(*map, *map_ty))),
+            ArrayStat { res, map_ty, map, kind, q } => {
+                f(res.into(), Some(Key::MapVal(*map, *map_ty)));
+                f(res.into(), Some(kind.into()));
+                f(res.into(), Some(q.into()));
+            }
+            ArrayCountDistinct { res, map_ty, map } => {
+                f(res.into(), Some(Key::MapVal(*map, *map_ty)))
+            }
+            ArrayArg {
+                res,
+                map_ty,
+                map,
+                dir,
+            } => {
+                f(res.into(), Some(Key::MapKey(*map, *map_ty)));
+                f(res.into(), Some(Key::MapVal(*map, *map_ty)));
+                f(res.into(), Some(dir.into()));
+            }
+            ArrayTop { res, map_ty, map, k } => {
+                f(res.into(), Some(k.into()));
+                f(Key::MapKey(res.reflect().0, Ty::MapIntStr), None);
+                f(Key::MapVal(res.reflect().0, Ty::MapIntStr), Some(Key::MapKey(*map, *map_ty)));
+            }
+            Asort { res, src_ty, src, dst_ty, dst, how, .. } => {
+                f(res.into(), Some(how.into()));
+                f(Key::MapKey(*dst, *dst_ty), None);
+                f(Key::MapVal(*dst, *dst_ty), Some(Key::MapVal(*src, *src_ty)));
+            }
+            Asorti { res, src_ty, src, dst_ty, dst, how } => {
+                f(res.into(), Some(how.into()));
+                f(Key::MapKey(*dst, *dst_ty), None);
+                f(Key::MapVal(*dst, *dst_ty), Some(Key::MapKey(*src, *src_ty)));
+            }
             Store { map_ty, map, key, val } => {
                 f(Key::MapKey(*map, *map_ty), Some(Key::Reg(*key, map_ty.key().unwrap())));
                 f(Key::MapVal(*map, *map_ty), Some(Key::Reg(*val, map_ty.val().unwrap())));
@@ -895,11 +1165,11 @@ pub(crate) mod boilerplate {
             | Call(_)
             | Ret
             | Printf { .. }
-            | Close(_)
             | NextLineStdinFused()
             | NextFile()
             | SetColumn(_, _)
             | AllocMap(_, _)
+            | SetExit(_, _)
             | Exit(_) => {}
         }
     }

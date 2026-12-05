@@ -12,13 +12,10 @@
 //!   in frawk but false in awk/mawk.
 
 use assert_cmd::Command;
-use std::fs::{read_to_string, File};
+use std::fs::{File, read_to_string};
 use std::io::Write;
 use tempfile::tempdir;
 
-#[cfg(feature = "llvm_backend")]
-const BACKEND_ARGS: &[&str] = &["-Binterp", "-Bllvm", "-Bcranelift"];
-#[cfg(not(feature = "llvm_backend"))]
 const BACKEND_ARGS: &[&str] = &["-Binterp", "-Bcranelift"];
 
 const COUNTRIES: &str = r#"Russia	8650	262	Asia
@@ -78,7 +75,7 @@ Algeria	920	18	Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ print }"#))
@@ -104,7 +101,7 @@ Australia	2968	14	Australia
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$1 == $4"#))
@@ -134,7 +131,7 @@ India	1269	637	Asia
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/Asia/"#))
@@ -164,7 +161,7 @@ India
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$4 ~ /Asia/ { print $1 }"#))
@@ -202,7 +199,7 @@ Algeria
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$4 !~ /Asia/ {print $1 }"#))
@@ -224,7 +221,7 @@ fn p_test_14() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/\$/"#))
@@ -246,7 +243,7 @@ fn p_test_15() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/\\/"#))
@@ -268,7 +265,7 @@ fn p_test_16() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/^.$/"#))
@@ -290,7 +287,7 @@ fn p_test_17() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$2 !~ /^[0-9]+$/"#))
@@ -312,7 +309,7 @@ fn p_test_18() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/(apple|cherry) (pie|tart)/"#))
@@ -334,7 +331,7 @@ fn p_test_19() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -381,7 +378,7 @@ Algeria 18
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ print $1, $3 }"#))
@@ -409,7 +406,7 @@ India	1269	637	Asia
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$4 == "Asia" && $3 > 500"#))
@@ -439,7 +436,7 @@ India	1269	637	Asia
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$4 == "Asia" || $4 == "Europe""#))
@@ -473,7 +470,7 @@ Algeria	920	18	Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/Asia/ || /Africa/"#))
@@ -503,7 +500,7 @@ India	1269	637	Asia
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$4 ~ /^(Asia|Europe)$/"#))
@@ -535,7 +532,7 @@ Brazil	3286	116	South America
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"/Canada/, /Brazil/"#))
@@ -570,7 +567,7 @@ fn p_test_24() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -616,7 +613,7 @@ fn p_test_25() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -643,7 +640,7 @@ fn p_test_26() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -672,7 +669,7 @@ fn p_test_26a() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -701,7 +698,7 @@ fn p_test_27() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -748,7 +745,7 @@ fn p_test_28() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ print NR ":" $0 }"#))
@@ -792,7 +789,7 @@ Algeria	920	18	Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"	{ gsub(/USA/, "United States"); print }"#))
@@ -836,7 +833,7 @@ fn p_test_3() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ printf "[%10s] [%-16d]\n", $1, $3 }"#))
@@ -880,7 +877,7 @@ fn p_test_30() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ print length($0), $0 }"#))
@@ -905,7 +902,7 @@ fn p_test_31() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -952,7 +949,7 @@ Alg 920 18 Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ $1 = substr($1, 1, 3); print }"#))
@@ -977,7 +974,7 @@ fn p_test_33() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1024,7 +1021,7 @@ Algeria 0.92 18 Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ $2 /= 1000; print }"#))
@@ -1068,7 +1065,7 @@ Algeria	920	18	Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1086,27 +1083,29 @@ $4 ~ /^South America$/	{ $4 = "SA" }
 
 #[test]
 fn p_test_36() {
+    // $5 is assigned a number, which is converted to a string with CONVFMT ("%.6g"), as in gawk
+    // and onetrue awk.
     let expected = String::from(
-        r#"Russia	8650	262	Asia	30.289017341040463
-Canada	3852	24	North America	6.230529595015576
-China	3692	866	Asia	234.56121343445287
-USA	3615	219	North America	60.58091286307054
-Brazil	3286	116	South America	35.30127814972611
-Australia	2968	14	Australia	4.716981132075472
-India	1269	637	Asia	501.9700551615445
-Argentina	1072	26	South America	24.253731343283583
-Sudan	968	19	Africa	19.628099173553718
-Algeria	920	18	Africa	19.565217391304348
-Russia	8650	262	Asia	30.289017341040463
-Canada	3852	24	North America	6.230529595015576
-China	3692	866	Asia	234.56121343445287
-USA	3615	219	North America	60.58091286307054
-Brazil	3286	116	South America	35.30127814972611
-Australia	2968	14	Australia	4.716981132075472
-India	1269	637	Asia	501.9700551615445
-Argentina	1072	26	South America	24.253731343283583
-Sudan	968	19	Africa	19.628099173553718
-Algeria	920	18	Africa	19.565217391304348
+        r#"Russia	8650	262	Asia	30.289
+Canada	3852	24	North America	6.23053
+China	3692	866	Asia	234.561
+USA	3615	219	North America	60.5809
+Brazil	3286	116	South America	35.3013
+Australia	2968	14	Australia	4.71698
+India	1269	637	Asia	501.97
+Argentina	1072	26	South America	24.2537
+Sudan	968	19	Africa	19.6281
+Algeria	920	18	Africa	19.5652
+Russia	8650	262	Asia	30.289
+Canada	3852	24	North America	6.23053
+China	3692	866	Asia	234.561
+USA	3615	219	North America	60.5809
+Brazil	3286	116	South America	35.3013
+Australia	2968	14	Australia	4.71698
+India	1269	637	Asia	501.97
+Argentina	1072	26	South America	24.2537
+Sudan	968	19	Africa	19.6281
+Algeria	920	18	Africa	19.5652
 "#,
     );
     let tmpdir = tempdir().unwrap();
@@ -1117,7 +1116,7 @@ Algeria	920	18	Africa	19.565217391304348
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1142,7 +1141,7 @@ fn p_test_37() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$1 "" == $2 """#))
@@ -1167,7 +1166,7 @@ fn p_test_38() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1286,7 +1285,7 @@ Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1337,7 +1336,7 @@ fn p_test_4() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"{ print NR, $0 }"#))
@@ -1449,7 +1448,7 @@ Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1475,7 +1474,7 @@ fn p_test_41() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1505,7 +1504,7 @@ African population in millions is 74
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1539,7 +1538,7 @@ North America:14934
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        let output = Command::cargo_bin("frawk")
+        let output = Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1559,27 +1558,29 @@ END	{ for (name in area)
 
 #[test]
 fn p_test_44() {
+    // The fields are non-numeric strings, so `n <= 1` compares them as strings and is false (as in
+    // gawk and onetrue awk); fact(n) then returns `n * ...`, i.e. 0.
     let expected = String::from(
-        r#"Russia! is 1
-Canada! is 1
-China! is 1
-USA! is 1
-Brazil! is 1
-Australia! is 1
-India! is 1
-Argentina! is 1
-Sudan! is 1
-Algeria! is 1
-Russia! is 1
-Canada! is 1
-China! is 1
-USA! is 1
-Brazil! is 1
-Australia! is 1
-India! is 1
-Argentina! is 1
-Sudan! is 1
-Algeria! is 1
+        r#"Russia! is 0
+Canada! is 0
+China! is 0
+USA! is 0
+Brazil! is 0
+Australia! is 0
+India! is 0
+Argentina! is 0
+Sudan! is 0
+Algeria! is 0
+Russia! is 0
+Canada! is 0
+China! is 0
+USA! is 0
+Brazil! is 0
+Australia! is 0
+India! is 0
+Argentina! is 0
+Sudan! is 0
+Algeria! is 0
 "#,
     );
     let tmpdir = tempdir().unwrap();
@@ -1590,7 +1591,7 @@ Algeria! is 1
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1662,7 +1663,7 @@ Algeria:920
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1709,7 +1710,7 @@ Algeria920
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"	{ print $1 $2 }"#))
@@ -1735,7 +1736,7 @@ fn p_test_47() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(format!(
@@ -1800,7 +1801,7 @@ South America:284
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1827,7 +1828,7 @@ fn p_test_48a() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1861,7 +1862,7 @@ USA	3615	219	North America
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1897,7 +1898,7 @@ USA	3615	219	North America
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -1925,7 +1926,7 @@ fn p_test_49() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$1 == "include" { system("cat " $2) }"#))
@@ -1970,7 +1971,7 @@ fn p_test_5() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -2009,7 +2010,7 @@ South America:Argentina:52
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -2098,7 +2099,7 @@ Algeria	920	18	Africa:
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -2212,7 +2213,7 @@ World Total		      0
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -2274,7 +2275,7 @@ fn p_test_5a() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -2303,7 +2304,7 @@ fn p_test_6() {
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"END	{ print NR }"#))
@@ -2337,7 +2338,7 @@ India	1269	637	Asia
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$3 > 100"#))
@@ -2367,7 +2368,7 @@ India
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$4 == "Asia" { print $1 }"#))
@@ -2395,7 +2396,7 @@ Sudan	968	19	Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(r#"$1 >= "S""#))
@@ -2439,7 +2440,7 @@ Algeria      920    18   Africa
         write!(file, "{}", COUNTRIES).unwrap();
     }
     for backend_arg in BACKEND_ARGS {
-        Command::cargo_bin("frawk")
+        Command::cargo_bin("zawk")
             .unwrap()
             .arg(String::from(*backend_arg))
             .arg(String::from(
@@ -2453,8 +2454,8 @@ BEGIN {
 {   row[NR] = $0
     for (i = 1; i <= NF; i++) {
         if ($i ~ number)
-            nwid[i] = max(nwid[i], length($i))
-        wid[i] = max(wid[i], length($i))
+            nwid[i] = max_of(nwid[i], length($i))
+        wid[i] = max_of(wid[i], length($i))
     }
 }
 
@@ -2471,7 +2472,7 @@ END {
     }
 }
 
-function max(x, y) { return (x > y) ? x : y }
+function max_of(x, y) { return (x > y) ? x : y }
 
 function numjust(n, s) {   # position s in field n
     return s substr(blanks, 1, int((wid[n]-nwid[n])/2))

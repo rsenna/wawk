@@ -275,8 +275,9 @@
 //! [static analysis algorithms]: https://cs.au.dk/~amoeller/spa/
 //! [Hindley-Milner]: https://en.wikipedia.org/wiki/Hindley%E2%80%93Milner_type_system
 //! [`State`]: [crate::types::State]
+use crate::ast;
 use crate::builtins;
-use crate::cfg::{self, Function, Ident, ProgramContext};
+use crate::cfg::{self, Function, Ident, ProgramContext, is_unused};
 use crate::common::{self, FileSpec, NodeIx, NumTy, Result};
 use crate::compile;
 use hashbrown::{HashMap, HashSet};
@@ -340,6 +341,8 @@ pub(crate) enum Constraint<T> {
     IterVal(T),
     IterValIn(T),
     Flows(T),
+    // Flows into the given node only if that node is an array (the array fallback of `try`).
+    FlowsIfMap(T, NodeIx),
     // TODO(ezr): have a shared Vec and just store a slice here?
     CallBuiltin(SmallVec<NodeIx>, builtins::Function),
     CallUDF(
@@ -359,6 +362,7 @@ impl<T> Constraint<T> {
             Constraint::IterValIn(_) => Constraint::IterValIn(s),
             Constraint::IterVal(_) => Constraint::IterVal(s),
             Constraint::Flows(_) => Constraint::Flows(s),
+            Constraint::FlowsIfMap(_, to) => Constraint::FlowsIfMap(s, *to),
             Constraint::CallBuiltin(args, f) => Constraint::CallBuiltin(args.clone(), *f),
             Constraint::CallUDF(nix, args, f) => Constraint::CallUDF(*nix, args.clone(), *f),
         }
@@ -375,7 +379,12 @@ impl Constraint<State> {
                 key: None,
                 val: None,
             })),
-            Constraint::KeyIn(Some(TVar::Scalar(k))) => Ok(Some(TVar::Map { key: *k, val: None })),
+            // Numeric keys are converted to strings in awk; maps only have Int or Str keys, so
+            // floating-point keys make the map Str-keyed.
+            Constraint::KeyIn(Some(TVar::Scalar(k))) => Ok(Some(TVar::Map {
+                key: k.map(|k| if k == BaseTy::Float { BaseTy::Str } else { k }),
+                val: None,
+            })),
             Constraint::KeyIn(op) => err!("Non-scalar KeyIn constraint: {:?}", op),
 
             Constraint::Key(None) => Ok(None),
@@ -409,11 +418,24 @@ impl Constraint<State> {
             ),
 
             Constraint::Flows(s) => Ok(*s),
+            Constraint::FlowsIfMap(s, to) => match tc.nw.read(*to) {
+                Some(TVar::Map { .. }) => Ok(*s),
+                _ => Ok(None),
+            },
+            // `E` may only be inferred as an array later: a scalar `F` must not reach the result yet.
+            Constraint::CallBuiltin(args, builtins::Function::TryElse)
+                if !tc.allow_null_try && tc.nw.read(args[0]).is_none() =>
+            {
+                Ok(None)
+            }
             Constraint::CallBuiltin(args, f) => {
                 let arg_state: SmallVec<State> = args.iter().map(|ix| *tc.nw.read(*ix)).collect();
                 f.step(&arg_state[..])
             }
             Constraint::CallUDF(nix, args, f) => {
+                if !tc.allow_null_args && args.iter().any(|ix| tc.nw.read(*ix).is_none()) {
+                    return Ok(None);
+                }
                 let ret_ix = tc.get_function(&tc.func_table[*f as usize], args.clone(), *nix);
                 Ok(*tc.nw.read(ret_ix))
             }
@@ -471,13 +493,13 @@ impl Rule {
                 (None, x) | (x, None) => x,
                 (Some(x), Some(y)) => match (x, y) {
                     (Iter(x), Iter(None)) | (Iter(None), Iter(x)) => Some(Iter(x)),
-                    (Iter(Some(x)), Iter(Some(y))) => {
-                        if x == y {
-                            cur
-                        } else {
-                            return err!("Incompatible iterator types: {:?} vs. {:?}", x, y);
-                        }
-                    }
+                    // Iterators range over map keys, so they widen like map keys do (see
+                    // join_key below): a key seen as Int and later as Str/Float becomes Str.
+                    (Iter(Some(x)), Iter(Some(y))) => match (x, y) {
+                        _ if x == y => cur,
+                        (BaseTy::Null, z) | (z, BaseTy::Null) => Some(Iter(Some(z))),
+                        _ => Some(Iter(Some(BaseTy::Str))),
+                    },
                     (Scalar(x), Scalar(None)) | (Scalar(None), Scalar(x)) => Some(Scalar(x)),
                     (Scalar(Some(x)), Scalar(Some(y))) => Some(Scalar(Some(value_rule(x, y)))),
                     (Map { key: k1, val: v1 }, Map { key: k2, val: v2 }) => {
@@ -509,12 +531,28 @@ impl Rule {
                             val: lift(value_rule, v1, v2),
                         })
                     }
+                    (Map { .. }, Scalar(_)) | (Scalar(_), Map { .. }) => {
+                        return err!(
+                            "a variable is used both as an array and as a scalar \
+                             (arrays of arrays such as `a[i][j]` are not supported)"
+                        );
+                    }
                     (t1, t2) => return err!("kinds do not match. {:?} vs {:?}", t1, t2),
                 },
             };
         }
         Ok((prev != &cur, cur))
     }
+}
+
+/// The name of the array type `ty` as written in the function docs, e.g. `map[int]str`.
+fn array_ty_name(ty: compile::Ty) -> String {
+    let base = |t: Result<compile::Ty>| match t {
+        Ok(compile::Ty::Int) => "int",
+        Ok(compile::Ty::Float) => "float",
+        _ => "str",
+    };
+    format!("map[{}]{}", base(ty.key()), base(ty.val()))
 }
 
 fn concrete(state: State) -> TVar<BaseTy> {
@@ -525,6 +563,25 @@ fn concrete(state: State) -> TVar<BaseTy> {
         Some(x) => x.map(concrete_scalar),
         None => TVar::Scalar(BaseTy::Null),
     }
+}
+
+/// Merge the return types of two function instances that share the same flattened arguments.
+/// Returns `None` to keep `prev`. The result does not depend on the order of the two inputs, so
+/// it does not depend on hash map iteration order either.
+fn merge_ret_ty(prev: compile::Ty, v: compile::Ty) -> Option<compile::Ty> {
+    use compile::Ty;
+    if prev == v {
+        return None;
+    }
+    let merged = match (prev, v) {
+        (Ty::Null, x) | (x, Ty::Null) => x,
+        (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => Ty::Float,
+        // Mixed scalars: a string can represent either value.
+        (Ty::Int | Ty::Float | Ty::Str, Ty::Int | Ty::Float | Ty::Str) => Ty::Str,
+        // Anything else (e.g. two different map types) cannot be merged; keep the old behavior.
+        _ => return None,
+    };
+    if merged == prev { None } else { Some(merged) }
 }
 
 fn flatten(tv: TVar<BaseTy>) -> Result<compile::Ty> {
@@ -642,6 +699,21 @@ pub(crate) struct TypeContext<'a, 'b> {
     func_table: &'a [Function<'b, &'b str>],
     local_globals: &'a HashSet<NumTy>,
     udf_nodes: Vec<NodeIx>,
+    // Names of global variables, for error messages.
+    global_names: HashMap<NumTy, &'b str>,
+    use_locs: &'a crate::cfg::UseLocs,
+    // Where each builtin call is in the program text, keyed by the target node of its
+    // `CallBuiltin` constraint; `use_locs.builtin_calls` only has the first call of each builtin.
+    call_locs: HashMap<NodeIx, crate::lexer::Loc>,
+    // The location of the statement whose constraints are being generated.
+    cur_loc: Option<crate::lexer::Loc>,
+    // Whether a user-defined function may be instantiated for a call with untyped arguments.
+    // Such an instance is shared by every call whose arguments are untyped at the time, which
+    // unifies their types (e.g. arrays with int and str keys), so these calls wait for their
+    // arguments to be typed first; calls whose arguments stay untyped are handled afterwards.
+    allow_null_args: bool,
+    // Whether `try E else F` takes the type of `F` when `E` still has no type.
+    allow_null_try: bool,
 }
 
 struct View<'a, 'b, 'c> {
@@ -692,6 +764,12 @@ impl<'b, 'c> TypeContext<'b, 'c> {
             func_table: &pc.funcs[..],
             local_globals: pc.local_globals_ref(),
             udf_nodes: Default::default(),
+            global_names: pc.global_names(),
+            use_locs: pc.use_locs(),
+            call_locs: Default::default(),
+            cur_loc: None,
+            allow_null_args: false,
+            allow_null_try: false,
         };
         tc.udf_nodes = (0..pc.funcs.len())
             .map(|_| tc.nw.add_rule(Rule::AlwaysNotify))
@@ -708,7 +786,29 @@ impl<'b, 'c> TypeContext<'b, 'c> {
             tc.get_function(main, /*arg_nodes=*/ Default::default(), main_base);
         }
 
-        tc.solve()?;
+        let mut res = tc.solve();
+        if res.is_ok() {
+            tc.allow_null_args = true;
+            res = tc.resolve_calls(|c| matches!(c, Constraint::CallUDF(..)));
+        }
+        if res.is_ok() {
+            tc.allow_null_try = true;
+            res = tc.resolve_calls(|c| {
+                matches!(c, Constraint::CallBuiltin(_, builtins::Function::TryElse))
+            });
+        }
+        if let Err(e) = res {
+            // A scalar local used as an array may make another value conflict first, as may a
+            // scalar passed to an array parameter of a builtin.
+            tc.check_scalar_locals()?;
+            tc.check_builtin_array_params()?;
+            return Err(e);
+        }
+        tc.check_builtin_array_params()?;
+        tc.check_builtin_args()?;
+        tc.check_udf_array_args()?;
+        tc.check_scalar_locals()?;
+        tc.check_ssa_kinds()?;
         let mut var_tys = HashMap::new();
         let mut func_tys = HashMap::new();
         for (Args { id, args, .. }, ix) in tc.funcs.iter() {
@@ -716,11 +816,26 @@ impl<'b, 'c> TypeContext<'b, 'c> {
             for a in args.iter().cloned() {
                 flat_args.push(flatten(concrete(a))?);
             }
-            if let Entry::Vacant(v) = func_tys.entry((*id, flat_args)) {
-                v.insert(flatten(concrete(*tc.nw.read(*ix)))?);
+            let v = flatten(concrete(*tc.nw.read(*ix)))?;
+            // Several instances (keyed on unflattened args) can share the same flattened args,
+            // e.g. `Map{key: Str}` and `Map{key: None}` both flatten to `MapStrStr`. Merge their
+            // return types instead of keeping whichever comes first in (unordered) iteration.
+            match func_tys.entry((*id, flat_args)) {
+                Entry::Vacant(vac) => {
+                    vac.insert(v);
+                }
+                Entry::Occupied(mut occ) => {
+                    if let Some(merged) = merge_ret_ty(*occ.get(), v) {
+                        occ.insert(merged);
+                    }
+                }
             }
         }
         for (Args { id, func_id, args }, ix) in tc.env.iter() {
+            // The placeholder variable has no register (see `ident_node`).
+            if is_unused(*id) {
+                continue;
+            }
             let mut flat_args = SmallVec::new();
             for a in args.iter().cloned() {
                 flat_args.push(flatten(concrete(a))?);
@@ -752,6 +867,14 @@ impl<'b, 'c> TypeContext<'b, 'c> {
                             (_, Ty::Float) => {
                                 occ.insert(v);
                             }
+                            // An instance whose arguments were never inferred (e.g. a map that is
+                            // only ever passed to this function, `Map{key: None}`) leaves locals
+                            // Null, while an instance sharing the same flattened args may give
+                            // them a concrete type. Null carries no information: take the other.
+                            (_, Ty::Null) => {}
+                            (Ty::Null, _) => {
+                                occ.insert(v);
+                            }
                             _ => {
                                 return err!(
                                     "coherence violation! (func_id={:?}) {:?} in args {:?}, we get both {:?} and {:?}\nenv={:?}",
@@ -770,9 +893,27 @@ impl<'b, 'c> TypeContext<'b, 'c> {
         }
         Ok(TypeInfo { var_tys, func_tys })
     }
+    /// Solve again from the nodes whose incoming constraint satisfies `pred`.
+    fn resolve_calls(&mut self, pred: impl Fn(&Constraint<()>) -> bool) -> Result<()> {
+        let calls: Vec<NodeIx> = self
+            .nw
+            .graph
+            .raw_edges()
+            .iter()
+            .filter(|e| pred(&e.weight.constraint))
+            .map(|e| e.target())
+            .collect();
+        for c in calls {
+            self.nw.wl.insert(c);
+        }
+        self.solve()
+    }
     fn solve(&mut self) -> Result<()> {
         let mut dep_indices: SmallVec<NodeIx> = Default::default();
         let mut deps: SmallVec<State> = Default::default();
+        // For each entry of `deps`: whether it comes from using the node as an array (`a[k]`,
+        // `k in a`, ...) rather than from an array value flowing into it.
+        let mut array_uses: SmallVec<bool> = Default::default();
         // TODO are updates to UDFs getting "lost" somehow? It seems like it isn't just changes in
         // arguments that could cause a change in the return type (imagine returning a global
         // variable from within a function). How do we ensure we see those updates?
@@ -782,6 +923,7 @@ impl<'b, 'c> TypeContext<'b, 'c> {
         while let Some(ix) = self.nw.wl.pop() {
             deps.clear();
             dep_indices.clear();
+            array_uses.clear();
             let Node { rule, cur_val } = self.nw.graph.node_weight(ix).unwrap().clone();
             // Iterate over the incoming edges; read their current values and evaluate the
             // constraints.
@@ -790,13 +932,69 @@ impl<'b, 'c> TypeContext<'b, 'c> {
             while let Some((e_ix, node_ix)) = walker.next(&self.nw.graph) {
                 let edge = self.nw.graph.edge_weight(e_ix).unwrap().clone();
                 let node_val = self.nw.graph.node_weight(node_ix).unwrap().cur_val;
-                deps.push(edge.constraint.sub(node_val).eval(self)?);
+                match edge.constraint.sub(node_val).eval(self) {
+                    Ok(dep) => {
+                        deps.push(dep);
+                        let from_const = matches!(
+                            self.nw.graph.node_weight(node_ix).unwrap().rule,
+                            Rule::Const(_)
+                        );
+                        array_uses.push(match edge.constraint {
+                            Constraint::KeyIn(_) | Constraint::ValIn(_) => true,
+                            Constraint::Flows(_) => from_const,
+                            _ => false,
+                        });
+                    }
+                    Err(e) => {
+                        // Key/Val constraints read a map; the others build one from a scalar.
+                        let as_array = matches!(
+                            edge.constraint,
+                            Constraint::Key(_) | Constraint::Val(_) | Constraint::IterVal(_)
+                        );
+                        let scalar_as_array = match (as_array, node_val) {
+                            (true, Some(TVar::Scalar(_))) => true,
+                            (false, Some(TVar::Map { .. })) => false,
+                            _ => return Err(e),
+                        };
+                        return Err(self.kind_error(node_ix, scalar_as_array));
+                    }
+                }
                 if edge.constraint.is_flow() {
                     dep_indices.push(node_ix);
                 }
             }
             // Compute an update value based on the newly-evaluated constraints.
-            let (changed, next) = rule.step(&cur_val, &deps[..])?;
+            let (changed, next) = match rule.step(&cur_val, &deps[..]) {
+                Ok(res) => res,
+                // A node that is (so far) a map receiving a scalar, or vice versa.
+                Err(e) => {
+                    let is_map = |d: &State| matches!(d, Some(TVar::Map { .. }));
+                    let has_scalar = matches!(cur_val, Some(TVar::Scalar(_)))
+                        || deps.iter().any(|d| matches!(d, Some(TVar::Scalar(_))));
+                    let maps = deps
+                        .iter()
+                        .zip(array_uses.iter())
+                        .filter(|(d, _)| is_map(d));
+                    let (mut array_use, mut array_value) = (false, is_map(&cur_val));
+                    for (_, used) in maps {
+                        if *used {
+                            array_use = true;
+                        } else {
+                            array_value = true;
+                        }
+                    }
+                    if !has_scalar {
+                        return Err(e);
+                    }
+                    if array_value {
+                        return Err(self.kind_error(ix, false));
+                    }
+                    if array_use {
+                        return Err(self.kind_error(ix, true));
+                    }
+                    return Err(e);
+                }
+            };
             if !changed {
                 continue;
             }
@@ -832,6 +1030,368 @@ impl<'b, 'c> TypeContext<'b, 'c> {
         Ok(())
     }
 
+    /// Check that no scalar is passed to a parameter of a builtin function that must be an array,
+    /// e.g. `split(s, 5)`. Done before reporting other errors: the array flowing into the scalar
+    /// argument makes the conflict show up elsewhere, or only when the call is compiled.
+    fn check_builtin_array_params(&self) -> Result<()> {
+        use petgraph::visit::EdgeRef;
+        for edge in self.nw.graph.raw_edges() {
+            let Constraint::CallBuiltin(args, f) = &edge.weight.constraint else {
+                continue;
+            };
+            let Some(name) = f.awk_name() else { continue };
+            for &i in f.array_params() {
+                let Some(arg) = args.get(i) else { continue };
+                // A variable may already have become an array when the scalar assigned to it
+                // conflicted: check the values flowing into it too.
+                let is_scalar = |ix: NodeIx| matches!(self.nw.read(ix), Some(TVar::Scalar(Some(b))) if *b != BaseTy::Null);
+                let receives_scalar = self
+                    .nw
+                    .graph
+                    .edges_directed(*arg, petgraph::Direction::Incoming)
+                    .any(|e| {
+                        matches!(e.weight().constraint, Constraint::Flows(_))
+                            && is_scalar(e.source())
+                    });
+                if !is_scalar(*arg) && !receives_scalar {
+                    continue;
+                }
+                let what = match self.var_name(*arg) {
+                    Some(d) => format!("{} is a scalar", d),
+                    None => "a scalar value is given".to_string(),
+                };
+                let msg = format!(
+                    "{}: argument {} must be an array, but {}",
+                    name,
+                    i + 1,
+                    what
+                );
+                let err = common::CompileError::new(msg);
+                return Err(match self.builtin_call_loc(edge.target(), f) {
+                    Some(loc) => err.with_loc(loc),
+                    None => err,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the builtin call `f` whose `CallBuiltin` constraint targets `ix` is: the call itself
+    /// when known, otherwise the first call of `f`.
+    fn builtin_call_loc(&self, ix: NodeIx, f: &builtins::Function) -> Option<crate::lexer::Loc> {
+        self.call_locs.get(&ix).copied().or_else(|| {
+            f.awk_name()
+                .and_then(|name| self.use_locs.builtin_calls.get(name))
+                .copied()
+        })
+    }
+
+    /// Check that the arguments of builtin functions are arrays exactly where the functions expect
+    /// arrays, e.g. that an array is not passed to a function parameter used as a scalar.
+    fn check_builtin_args(&self) -> Result<()> {
+        for edge in self.nw.graph.raw_edges() {
+            let Constraint::CallBuiltin(args, f) = &edge.weight.constraint else {
+                continue;
+            };
+            let mut tys = SmallVec::new();
+            for a in args.iter() {
+                tys.push(flatten(concrete(*self.nw.read(*a)))?);
+            }
+            // Other errors in the signature are reported when the call is compiled.
+            let Ok((expected, ret)) = f.type_sig(&tys[..]) else {
+                continue;
+            };
+            // An array result is not converted either: it must keep the type of the builtin.
+            let res_ty = flatten(concrete(*self.nw.read(edge.target())))?;
+            if ret.is_array() && res_ty.is_array() && ret != res_ty {
+                let name = f.awk_name().unwrap_or("builtin");
+                let msg = format!(
+                    "the array returned by `{}()` has type {}, but it is used as an array of type {} \
+                     (e.g. passed to a function parameter that also receives arrays of another type)",
+                    name,
+                    array_ty_name(ret),
+                    array_ty_name(res_ty),
+                );
+                let err = common::CompileError::new(msg);
+                return Err(match self.builtin_call_loc(edge.target(), f) {
+                    Some(loc) => err.with_loc(loc),
+                    None => err,
+                });
+            }
+            for (i, ((arg, ty), exp)) in
+                args.iter().zip(tys.iter()).zip(expected.iter()).enumerate()
+            {
+                if ty.is_array() != exp.is_array() && *ty != compile::Ty::Null {
+                    let err = self.kind_error(*arg, !ty.is_array());
+                    // E.g. a literal: report the call instead.
+                    let loc = self.builtin_call_loc(edge.target(), f);
+                    return Err(match (err.1, loc) {
+                        (None, Some(loc)) => err.with_loc(loc),
+                        _ => err,
+                    });
+                }
+                // Arrays are not converted between key and value types.
+                if ty.is_array() && ty != exp {
+                    return Err(self.array_arg_error(edge.target(), f, i, *arg, *ty, *exp));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that an array passed to a user-defined function has the type of the parameter it is
+    /// passed to: arrays are passed by reference, so they are never converted. This fails when a
+    /// parameter receives arrays of different types (e.g. with int and str keys) from different
+    /// calls whose types could not be told apart.
+    fn check_udf_array_args(&self) -> Result<()> {
+        for edge in self.nw.graph.raw_edges() {
+            let Constraint::CallUDF(_, arg_nodes, f) = &edge.weight.constraint else {
+                continue;
+            };
+            // The instance of the function for the final types of the arguments, as in
+            // `get_function` (missing arguments are null).
+            let func = &self.func_table[*f as usize];
+            let mut args: SmallVec<State> = arg_nodes.iter().map(|ix| *self.nw.read(*ix)).collect();
+            args.resize(func.args.len(), None);
+            if !self.funcs.contains_key(&Args {
+                id: *f,
+                func_id: None,
+                args: args.clone(),
+            }) {
+                continue;
+            }
+            for (param, arg) in func.args.iter().zip(args.iter()) {
+                let key = Args {
+                    id: param.id,
+                    func_id: Some(*f),
+                    args: args.clone(),
+                };
+                let Some(ix) = self.env.get(&key) else {
+                    continue;
+                };
+                let arg_ty = flatten(concrete(*arg))?;
+                let param_ty = flatten(concrete(*self.nw.read(*ix)))?;
+                if !arg_ty.is_array() || !param_ty.is_array() || arg_ty == param_ty {
+                    continue;
+                }
+                let msg = format!(
+                    "parameter `{}` of function `{}` receives arrays of different types ({} and {}); \
+                     zawk requires the arrays passed to a parameter to have the same key and value types, \
+                     e.g. use separate functions, or copy the array into one with string keys",
+                    ast::source_name(param.name),
+                    func.name,
+                    array_ty_name(arg_ty),
+                    array_ty_name(param_ty),
+                );
+                let err = common::CompileError::new(msg);
+                return Err(match self.use_locs.udf_calls.get(f) {
+                    Some(loc) => err.with_loc(*loc),
+                    None => err,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// An error for the array `arg`, of type `ty`, passed as argument `i` of the builtin `f`,
+    /// which expects an array of type `exp`.
+    fn array_arg_error(
+        &self,
+        call: NodeIx,
+        f: &builtins::Function,
+        i: usize,
+        arg: NodeIx,
+        ty: compile::Ty,
+        exp: compile::Ty,
+    ) -> common::CompileError {
+        let name = f.awk_name().unwrap_or("builtin");
+        let hint = match exp.key() {
+            Ok(compile::Ty::Int) if ty.key().ok() != Some(compile::Ty::Int) => {
+                " with integer keys (a[1], a[2], ...)"
+            }
+            _ => "",
+        };
+        let what = match self.describe(arg) {
+            Some(d) => format!("array {}", d),
+            None => "the array".to_string(),
+        };
+        let msg = format!(
+            "{}: argument {} must be an array{} of type {}, but {} has type {}",
+            name,
+            i + 1,
+            hint,
+            array_ty_name(exp),
+            what,
+            array_ty_name(ty)
+        );
+        let err = common::CompileError::new(msg);
+        match self.builtin_call_loc(call, f) {
+            Some(loc) => err.with_loc(loc),
+            None => err,
+        }
+    }
+
+    /// Check that no scalar local (`local x`) is used as an array. Its declaration assigns it its
+    /// own `uninit_var`, which only becomes an array when the local is one.
+    fn check_scalar_locals(&self) -> Result<()> {
+        for (Args { id, func_id, .. }, ix) in self.env.iter() {
+            // Globals referenced only from the main program are local to it.
+            let name = func_id
+                .and_then(|f| {
+                    self.func_table[f as usize]
+                        .args
+                        .iter()
+                        .find(|a| a.id.low == id.low)
+                })
+                .map(|a| a.name)
+                .or_else(|| self.global_names.get(&id.low).copied());
+            if !name.is_some_and(ast::is_uninit_var)
+                || !matches!(self.nw.read(*ix), Some(TVar::Map { .. }))
+            {
+                continue;
+            }
+            for n in self.nw.graph.neighbors(*ix) {
+                let Some(local) = self.var_name(n) else {
+                    continue;
+                };
+                let err = self.kind_error(n, true);
+                let hint = local.split('`').nth(1).unwrap_or("x");
+                return Err(common::CompileError(
+                    format!("{} (declare it with `local {}[]`)", err.0, hint),
+                    err.1,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that no variable is both an array and a scalar. Assigning to a scalar variable
+    /// introduces a new SSA version of it with its own type node, so `x[1] = 1; x = 2` does not
+    /// produce a conflict during solving: the two versions of `x` must be compared here.
+    fn check_ssa_kinds(&self) -> Result<()> {
+        // (variable, function, argument types) -> (type node of a version, whether it is an array)
+        type Kinds<'s> = HashMap<(Ident, Option<NumTy>, &'s [State]), (Option<NodeIx>, bool)>;
+        let mut kinds: Kinds<'_> = HashMap::new();
+        for (Args { id, func_id, args }, ix) in self.env.iter() {
+            // The placeholder variable receives discarded values of every kind.
+            if is_unused(*id) {
+                continue;
+            }
+            let entry = kinds
+                .entry((id._base(), *func_id, &args[..]))
+                .or_insert((None, false));
+            match self.nw.read(*ix) {
+                Some(TVar::Map { .. }) => entry.0 = Some(*ix),
+                // Versions that are never assigned a value (e.g. the initial one) stay null.
+                Some(TVar::Scalar(Some(b))) if *b != BaseTy::Null => entry.1 = true,
+                _ => {}
+            }
+        }
+        for (map_ix, has_scalar) in kinds.values() {
+            if let (Some(ix), true) = (map_ix, has_scalar) {
+                return Err(self.kind_error(*ix, false));
+            }
+        }
+        Ok(())
+    }
+
+    /// An error for a value that is used both as an array and as a scalar: a scalar used as an
+    /// array if `scalar_as_array`, otherwise an array used as a scalar. As in gawk, the message
+    /// names the variable when there is one.
+    fn kind_error(&self, ix: NodeIx, scalar_as_array: bool) -> common::CompileError {
+        let desc = self.describe(ix);
+        let msg = match (scalar_as_array, desc) {
+            (true, Some(d)) => format!("attempt to use scalar {} as an array", d),
+            (true, None) => "attempt to use a scalar value as an array".to_string(),
+            (false, Some(d)) => format!("attempt to use array {} in a scalar context", d),
+            (false, None) => "attempt to use an array in a scalar context".to_string(),
+        };
+        let err = common::CompileError::new(msg);
+        match self.kind_error_loc(ix, scalar_as_array) {
+            Some(loc) => err.with_loc(loc),
+            None => err,
+        }
+    }
+
+    /// Where the value at `ix` is used the wrong way: for a variable, its first use as an array
+    /// if `scalar_as_array`, otherwise its first use as a scalar (or else its first use); for the
+    /// result of a builtin, the call of the builtin.
+    fn kind_error_loc(&self, ix: NodeIx, scalar_as_array: bool) -> Option<crate::lexer::Loc> {
+        use petgraph::Direction::Incoming;
+        let uses = self.use_locs;
+        let var_loc = |ix: NodeIx| {
+            let (key, _) = self.env.iter().find(|(_, v)| **v == ix)?;
+            let low = key.id.low;
+            let kind = if scalar_as_array {
+                &uses.array
+            } else {
+                &uses.scalar
+            };
+            kind.get(&low).or_else(|| uses.any.get(&low)).copied()
+        };
+        if let Some(loc) = var_loc(ix) {
+            return Some(loc);
+        }
+        // As in `describe`: the value may flow in from a variable or a builtin call.
+        for n in self.nw.graph.neighbors_directed(ix, Incoming) {
+            if let Some(loc) = var_loc(n) {
+                return Some(loc);
+            }
+            for e in self.nw.graph.edges_directed(n, Incoming) {
+                if let Constraint::CallBuiltin(_, f) = &e.weight().constraint
+                    && let Some(loc) = self.builtin_call_loc(n, f) {
+                        return Some(loc);
+                    }
+            }
+        }
+        None
+    }
+
+    /// Describe the value at `ix` for an error message: the variable it belongs to, or the
+    /// builtin function that computed it.
+    fn describe(&self, ix: NodeIx) -> Option<String> {
+        use petgraph::Direction::Incoming;
+        if let Some(d) = self.var_name(ix) {
+            return Some(d);
+        }
+        // Values flow into a node through intermediate nodes, such as the one holding the result
+        // of a builtin call.
+        for n in self.nw.graph.neighbors_directed(ix, Incoming) {
+            if let Some(d) = self.var_name(n) {
+                return Some(d);
+            }
+            for e in self.nw.graph.edges_directed(n, Incoming) {
+                if let Constraint::CallBuiltin(_, f) = &e.weight().constraint
+                    && let Some(name) = f.awk_name() {
+                        return Some(format!("returned by `{}()`", name));
+                    }
+            }
+        }
+        None
+    }
+
+    /// The name of the variable whose type is the node `ix`, if any.
+    fn var_name(&self, ix: NodeIx) -> Option<String> {
+        let (key, _) = self.env.iter().find(|(_, v)| **v == ix)?;
+        let low = key.id.low;
+        if let Some(func_id) = key.func_id {
+            let func = &self.func_table[func_id as usize];
+            if let Some(arg) = func.args.iter().find(|a| a.id.low == low) {
+                let name = arg.name.to_string();
+                let name = ast::source_name(&name);
+                return Some(if ast::is_local_name(arg.name) {
+                    format!("`{}` (local variable of function `{}`)", name, func.name)
+                } else {
+                    format!("`{}` (parameter of function `{}`)", name, func.name)
+                });
+            }
+        }
+        // Globals referenced only from the main program are local to it.
+        self.global_names
+            .get(&low)
+            .map(|name| format!("`{}`", ast::source_name(name)))
+    }
+
     pub(crate) fn constant(&mut self, tv: State) -> NodeIx {
         use hashbrown::hash_map::Entry::*;
         match self.base.entry(tv) {
@@ -843,6 +1403,11 @@ impl<'b, 'c> TypeContext<'b, 'c> {
             }
         }
     }
+    /// A new type variable, e.g. to relate the types of builtin function arguments.
+    pub(crate) fn fresh_var(&mut self) -> NodeIx {
+        self.nw.add_rule(Rule::Var)
+    }
+
     pub(crate) fn constrain_as_map(&mut self, ix: NodeIx) {
         // To be completely explicit, this function assigns a unique `Flows` constraint into a map
         // from the constant node that "just specifies the node is a Map".
@@ -886,8 +1451,20 @@ impl<'b, 'c> TypeContext<'b, 'c> {
         };
 
         // Check if we have already created the function
-        if let Some(ix) = self.funcs.get(&key) {
-            return *ix;
+        if let Some(ix) = self.funcs.get(&key).cloned() {
+            // The instance is shared with earlier call sites, but this call's arguments still
+            // need to flow into the parameters; otherwise constraints inferred for the parameters
+            // (e.g. "is a map") never reach these arguments.
+            let mut view = View {
+                tc: self,
+                frame_id: *ident,
+                frame_args: key.args,
+            };
+            for (cfg::Arg { id, .. }, arg_node) in args.iter().zip(arg_nodes.iter().cloned()) {
+                let param_ix = view.ident_node(id);
+                view.nw.add_dep(arg_node, param_ix, Constraint::Flows(()));
+            }
+            return ix;
         }
         // Just return a new node for the return value. We will infer return types by looking up
         // this node later and adding dependencies when we encounter a `Return` stmt.
@@ -911,6 +1488,7 @@ impl<'b, 'c> TypeContext<'b, 'c> {
         }
         let nodes = cfg.raw_nodes();
         for bb in nodes {
+            view.cur_loc = None;
             for stmt in bb.weight.q.iter() {
                 view.constrain_stmt(stmt);
             }
@@ -935,6 +1513,9 @@ impl<'b, 'c, 'd> View<'b, 'c, 'd> {
                 .push(tmp_res);
         }
         let from = self.nw.base_node;
+        if let Some(loc) = self.cur_loc {
+            self.call_locs.insert(tmp_res, loc);
+        }
         self.nw
             .add_dep(from, tmp_res, Constraint::CallBuiltin(args, f));
         self.nw.add_dep(tmp_res, to, Constraint::Flows(()));
@@ -984,10 +1565,15 @@ impl<'b, 'c, 'd> View<'b, 'c, 'd> {
             }
             Printf(fmt, args, out) => self.printf_internal(Some(fmt), &args[..], out),
             PrintAll(args, out) => self.printf_internal(None, &args[..], out),
-            // Builtins have fixed types; no constraint generation is necessary.
+            SetBuiltin(_, e) => {
+                // Infer the RHS independently of the builtin's fixed destination type.
+                let rhs_ix = self.nw.add_rule(Rule::Var);
+                self.constrain_expr(e, rhs_ix);
+            }
             // For IterDrop, we do not add extra constraints because IterBegin and IterNext will be
             // sufficient to determine the type of a given iterator.
-            IterDrop(_) | SetBuiltin(_, _) => {}
+            Loc(loc) => self.cur_loc = *loc,
+            IterDrop(_) => {}
         }
     }
 
@@ -1061,7 +1647,15 @@ impl<'b, 'c, 'd> View<'b, 'c, 'd> {
                 let arr_ix = self.val_node(arr);
                 let ix_ix = self.val_node(ix);
                 self.constrain_as_map(arr_ix);
-                self.nw.add_dep(arr_ix, ix_ix, Constraint::Key(()));
+                // Referencing `a[k]` creates the element in awk, so the index type also flows
+                // into the map's key type (as in AsgnIndex).
+                //
+                // There is deliberately no `arr -> ix` (`Constraint::Key`) edge: the index keeps
+                // its own type and `load_map` converts it to the map's key type. Such an edge
+                // would let the key type flow back into the index, and when the index is a
+                // function parameter the specialized function would pop its argument into a
+                // register of a different type than the body reads, silently losing the key.
+                self.nw.add_dep(ix_ix, arr_ix, Constraint::KeyIn(()));
                 self.nw.add_dep(arr_ix, to, Constraint::Val(()));
             }
             IterBegin(arr) => {
@@ -1108,7 +1702,10 @@ impl<'b, 'c, 'd> View<'b, 'c, 'd> {
     }
 
     fn ident_node(&mut self, id: &Ident) -> NodeIx {
-        let is_global = self.is_global(id);
+        // The placeholder variable receives discarded values (e.g. of `r = f()` in a function
+        // body) of every kind. Its SSA versions are numbered per function, so keying it globally
+        // would merge unrelated versions from different functions into one node.
+        let is_global = self.is_global(id) && !is_unused(*id);
         let key = Args {
             id: *id,
             func_id: if is_global { None } else { Some(self.frame_id) },

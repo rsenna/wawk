@@ -127,7 +127,13 @@ Cargo.lock
 
 # End of https://www.toptal.com/developers/gitignore/api/rust,visualstudiocode,jetbrains+all
 
+.DS_Store
 .env
 dependencies.txt
 .envrc
 http-client.private.env.json
+review.md
+sqlite.db
+crates.txt
+todo.md
+ops.just

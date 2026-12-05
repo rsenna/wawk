@@ -3,10 +3,10 @@
 /// maintainable than if I had written the parser by hand.
 use crate::{
   arena::Arena,
-  ast::{Pattern, Expr, Stmt, Binop, Unop, Prog, FunDec},
+  ast::{expr_key, Pattern, Expr, Stmt, Binop, Unop, Prog, FunDec},
   builtins::Function,
   common::{FileSpec, Either},
-  runtime::{strtoi,strtod,hextoi},
+  runtime::{strtod,exact_int_literal,parse_int_literal,parse_radix_literal},
   lexer::{self, Tok},
 };
 
@@ -32,7 +32,9 @@ ToplevelBraced: () = {
 
 UnbracedPattern: () = {
   <Expr> "\n"+ => prog.pats.push((Pattern::Bool(<>), None)),
-  <e1:BaseTerm> "," <e2:BaseTerm> "\n"+ => prog.pats.push((Pattern::Comma(e1, e2), None)),
+  <Expr> SemiSep => prog.pats.push((Pattern::Bool(<>), None)),
+  <e1:Expr> "," "\n"* <e2:Expr> "\n"+ => prog.pats.push((Pattern::Comma(e1, e2), None)),
+  <e1:Expr> "," "\n"* <e2:Expr> SemiSep => prog.pats.push((Pattern::Comma(e1, e2), None)),
 }
 
 ProgInner: () = {
@@ -43,59 +45,71 @@ ProgInner: () = {
 }
 
 pub Prog: () = {
-  "\n"* ProgInner?
+  "\n"* ProgInner? =>? crate::parsing::check_local_names(prog),
 }
 
 Function: FunDec<'a, 'a, &'a str> = {
-    <name:"FUNDEC"> "(" <args:FormalParams?> Rparen <body:Block> =>
+    <name:"FUNDEC"> "(" <args:FormalParams?> Rparen <body:Block> => {
+        let args = args.unwrap_or(Default::default());
+        let params = args.len();
         FunDec {
           name,
           body,
-          args: args.unwrap_or(Default::default()),
-       }
+          args: crate::parsing::end_function_scope(args, arena, prog),
+          params,
+        }
+    }
 }
 
 FormalParams: Vec<&'a str> = {
    <"IDENT"> => vec![<>],
-   <v:(<"IDENT"> ",")+> <iopt:(<"IDENT">)?> => match iopt {
+   <v:(<"IDENT"> "," "\n"*)+> <iopt:(<"IDENT">)?> => match iopt {
       Some(e) => { let mut v = v; v.push(e); v }
       None => v,
    }
 }
 
 Begin: &'a Stmt<'a,'a,&'a str> = {
-    "BEGIN" "\n"* <Block> => <>
+    <l:@L> "BEGIN" "\n"* <b:Block> <r:@R> => {
+        prog.rule_spans.push(("BEGIN", l, r));
+        crate::parsing::end_rule_scope(b, arena, prog)
+    },
 }
 
 Prepare: &'a Stmt<'a,'a,&'a str> = {
-    "PREPARE" "\n"* <Block> => <>
+    "PREPARE" "\n"* <b:Block> => crate::parsing::end_rule_scope(b, arena, prog),
 }
 
 BeginFile: &'a Stmt<'a,'a,&'a str> = {
-    "BEGINFILE" "\n"* <Block> => <>
+    "BEGINFILE" "\n"* <b:Block> => crate::parsing::end_rule_scope(b, arena, prog),
 }
 
 EndFile: &'a Stmt<'a,'a,&'a str> = {
-    "ENDFILE" "\n"* <Block> => <>
+    "ENDFILE" "\n"* <b:Block> => crate::parsing::end_rule_scope(b, arena, prog),
 }
 
 End: &'a Stmt<'a,'a,&'a str> = {
-    "END" "\n"* <Block> => <>
+    <l:@L> "END" "\n"* <b:Block> <r:@R> => {
+        prog.rule_spans.push(("END", l, r));
+        crate::parsing::end_rule_scope(b, arena, prog)
+    },
 }
 
 PatAction: (Pattern<'a,'a,&'a str>, Option<&'a Stmt<'a,'a,&'a str>>) = {
   <p:Expr?> <b:Block> => (match p {
                    Some(e) => Pattern::Bool(e),
                    None => Pattern::Null,
-              }, Some(b)),
-  <l:BaseTerm> "," <r:BaseTerm> <b:Block> => (Pattern::Comma(l, r), Some(b)),
+              }, Some(crate::parsing::end_rule_scope(b, arena, prog))),
+  // A range pattern: both ends are full expressions, as in `NR == 1, NR == 3`.
+  <l:Expr> "," "\n"* <r:Expr> <b:Block> =>
+      (Pattern::Comma(l, r), Some(crate::parsing::end_rule_scope(b, arena, prog))),
 }
 
 // Resolving if/else groupings courtesy of wikipedia
 
 Stmt: &'a Stmt<'a, 'a, &'a str> = {
-    OpenStmt,
-    ClosedStmt,
+    <l:@L> <s:OpenStmt> => crate::parsing::run_loc(s, l, prog),
+    <l:@L> <s:ClosedStmt> => crate::parsing::run_loc(s, l, prog),
 }
 
 OpenStmt: &'a Stmt<'a,'a,&'a str> = {
@@ -109,8 +123,12 @@ OpenStmt: &'a Stmt<'a,'a,&'a str> = {
                 update.map(|x| arena.alloc(Stmt::Expr(x))),
                 body
         )),
-    "for" "(" <id:"IDENT"> "in" <arr:Expr> Rparen <body:OpenStmt> =>
-        arena.alloc(Stmt::ForEach(id, arr, body)),
+    <l:@L> "for" "(" <id:"IDENT"> "in" <arr:Expr> Rparen <body:OpenStmt> =>?
+        crate::parsing::foreach(id, arr, body, l, arena, prog),
+    <l:@L> "for" "(" <k:"IDENT"> "," <v:"IDENT"> "in" <arr:Expr> Rparen <body:OpenStmt> =>?
+        crate::parsing::foreach_kv(k, v, arr, body, l, arena, prog),
+    <l:@L> "for" "(" <id:"IDENT"> "in" <start:Expr> <r:RangeOp> <end:Expr> Rparen <body:OpenStmt> =>?
+        crate::parsing::for_range(id, start, end, r, body, l, arena, prog),
 }
 
 ClosedStmt: &'a Stmt<'a,'a,&'a str> = {
@@ -118,74 +136,254 @@ ClosedStmt: &'a Stmt<'a,'a,&'a str> = {
     "if" "(" <cond:Expr> Rparen <s1:ClosedStmt> Else <s2:ClosedStmt> =>
            arena.alloc(Stmt::If(cond, s1, Some(s2))),
     "while" "(" <cond:Expr> Rparen <body:ClosedStmt> => arena.alloc(Stmt::While(false, cond, body)),
-    "for" "(" <init: ExprNoIn?> ";" <cond:Expr?> ";" <update:Expr?> Rparen <body:ClosedLoopBody> =>
+    "for" "(" <init: ExprNoIn?> ";" <cond:Expr?> ";" <update:Expr?> Rparen <body:ClosedStmt> =>
         arena.alloc(Stmt::For(
                 init.map(|x| arena.alloc(Stmt::Expr(x))),
                 cond,
                 update.map(|x| arena.alloc(Stmt::Expr(x))),
                 body
         )),
-    "for" "(" <id:"IDENT"> "in" <arr:Expr> Rparen <body:ClosedLoopBody> =>
-        arena.alloc(Stmt::ForEach(id, arr, body)),
+    <l:@L> "for" "(" <id:"IDENT"> "in" <arr:Expr> Rparen <body:ClosedStmt> =>?
+        crate::parsing::foreach(id, arr, body, l, arena, prog),
+    <l:@L> "for" "(" <k:"IDENT"> "," <v:"IDENT"> "in" <arr:Expr> Rparen <body:ClosedStmt> =>?
+        crate::parsing::foreach_kv(k, v, arr, body, l, arena, prog),
+    <l:@L> "for" "(" <id:"IDENT"> "in" <start:Expr> <r:RangeOp> <end:Expr> Rparen <body:ClosedStmt> =>?
+        crate::parsing::for_range(id, start, end, r, body, l, arena, prog),
 
 
     Do <body:BaseStmt> "while" "(" <cond:Expr> ")" Sep => arena.alloc(Stmt::DoWhile(cond, body)),
+    "switch" "(" <e:Expr> Rparen Lbrace <cases:SwitchCase*> Rbrace =>? {
+        crate::parsing::check_switch_cases(&cases)?;
+        let cases: Vec<_> = cases.into_iter().map(|(_, label, body)| (label, body)).collect();
+        Ok(arena.alloc(Stmt::Switch(e, arena.alloc_slice(&cases[..]))))
+    },
 }
 
-Getline : &'a Expr<'a, 'a, &'a str> = {
-    "getline" <into:BaseTerm?> <from:("<" <Expr>)?> =>
-      arena.alloc(Expr::Getline{into, from, is_file: true}),
-    <from:PrecFieldRef> "|" "getline" <into:BaseTerm?> =>
+// The `..` (exclusive) or `..=` (inclusive) of a range in `for (i in start..end)`.
+RangeOp: bool = {
+    ".." => false,
+    "..=" => true,
+}
+
+// A case of a switch statement, whose body runs until the next case label.
+SwitchCase: crate::parsing::SwitchCase<'a> = {
+    <loc:@L> <label:CaseLabel> ":" "\n"* <body:Stmt*> =>
+        (loc, label, arena.alloc(Stmt::Block(arena.new_vec_from_slice(&body[..])))),
+}
+
+// As in gawk, a case label is a numeric constant (optionally signed), a string constant or a regex
+// constant.
+CaseLabel: Option<&'a Expr<'a,'a,&'a str>> = {
+    "default" => None,
+    "case" <CaseValue> => Some(<>),
+}
+
+CaseValue: &'a Expr<'a,'a,&'a str> = {
+    CaseNum,
+    "+" <CaseNum>,
+    "-" <n:CaseNum> => arena.alloc(match n {
+        Expr::ILit(i) if *i != i64::MIN => Expr::ILit(-*i),
+        Expr::ILit(i) => Expr::FLit(-(*i as f64)),
+        Expr::FLit(f) => Expr::FLit(-*f),
+        _ => unreachable!(),
+    }),
+    <l:@L> <s:"STRLIT"> => {
+      let e: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::StrLit(lexer::parse_string_literal(s, &arena, buf)));
+      prog.locs.insert(expr_key(e), l);
+      e
+  },
+    <l:@L> <s:"RAWSTRLIT"> => {
+      let e: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::StrLit(arena.alloc_bytes(s.as_bytes())));
+      prog.locs.insert(expr_key(e), l);
+      e
+  },
+    "PATLIT" => arena.alloc(Expr::PatLit(lexer::parse_regex_literal(<>, &arena, buf))),
+}
+
+// `match subject { pat => value, ... }`, see `parsing::match_expr`. Arms are separated by commas,
+// semicolons or newlines.
+MatchExpr: &'a Expr<'a,'a,&'a str> = {
+    "match" <s:Expr> "{" MatchSep? "}" =>? crate::parsing::match_expr(s, Vec::new(), arena, prog),
+    "match" <s:Expr> "{" MatchSep? <arms:MatchArms> MatchSep? "}" =>?
+        crate::parsing::match_expr(s, arms, arena, prog),
+}
+
+MatchSep: () = {
+    MatchSepTok,
+    MatchSep MatchSepTok,
+}
+
+MatchSepTok: () = { ",", ";", "\n" }
+
+MatchArms: Vec<crate::parsing::MatchArm<'a>> = {
+    <MatchArm> => vec![<>],
+    <v:MatchArms> MatchSep <a:MatchArm> => { let mut v = v; v.push(a); v },
+}
+
+MatchArm: crate::parsing::MatchArm<'a> = {
+    // `"a" | 1 | /re/ => value`: the same literals as switch case labels.
+    <l:@L> <p:MatchPats> "=>" "\n"* <v:Expr> => (l, crate::parsing::MatchPat::Lits(p), v),
+    // `/re/ as m => value`: `m` is a local array holding the groups of the match in `value`.
+    <l:@L> <b:MatchBind> "=>" "\n"* <v:Expr> => crate::parsing::end_match_bind(b, v, l, prog),
+    // `_ => value`.
+    <l:@L> <i:"IDENT"> "=>" "\n"* <v:Expr> =>? crate::parsing::match_default(i, v, l),
+}
+
+MatchPats: Vec<&'a Expr<'a,'a,&'a str>> = {
+    <CaseValue> => vec![<>],
+    <v:MatchPats> "|" "\n"* <c:CaseValue> => { let mut v = v; v.push(c); v },
+}
+
+// `/re/ as m`, declaring `m` before the value of the arm is parsed.
+MatchBind: crate::parsing::MatchBind<'a> = {
+    <re:"PATLIT"> <kw:"IDENT"> <l:@L> <name:"IDENT"> =>?
+        crate::parsing::match_bind(lexer::parse_regex_literal(re, &arena, buf), kw, name, l, arena, prog),
+}
+
+CaseNum: &'a Expr<'a,'a,&'a str> = {
+  "INT" => arena.alloc(exact_int_literal(parse_int_literal(lexer::strip_digit_separators(<>).as_bytes())).map_or_else(Expr::FLit, Expr::ILit)),
+  "HEX" => arena.alloc(exact_int_literal(parse_radix_literal(lexer::strip_digit_separators(<>).as_bytes())).map_or_else(Expr::FLit, Expr::ILit)),
+  "FLOAT" => arena.alloc(Expr::FLit(strtod(lexer::strip_digit_separators(<>).as_bytes()))),
+}
+
+// getline is an operand of the comparison operators, so its result can be assigned and compared:
+// `while (getline line < file > 0)`, `r = getline`, `while ("cmd" | getline > 0)`.
+//
+// `getline [var] < file` reads the file named by a concatenation, so a following `> 0` is a
+// comparison (gawk reads `getline x < f ".txt"` as `(getline x < f) ".txt"`; zawk reads the file
+// `f ".txt"`).
+GetlineFile: &'a Expr<'a, 'a, &'a str> = {
+    "getline" <into:PrecFieldRef?> "<" <from:PrecCat> =>
+      arena.alloc(Expr::Getline{into, from: Some(from), is_file: true}),
+}
+
+// `getline [var]` reads the main input. It is not the left operand of `<` or `<=`, where `<` is an
+// input redirection.
+GetlinePlain: &'a Expr<'a, 'a, &'a str> = {
+    "getline" <into:PrecFieldRef?> =>
+      arena.alloc(Expr::Getline{into, from: None, is_file: true}),
+}
+
+// `getline [var]`, optionally with a unary `-`, `+` or `!` (`x = -getline`), as in gawk where
+// getline is a `simp_exp`. Like plain getline, it is not an operand of concatenation.
+GetlineUnary: &'a Expr<'a, 'a, &'a str> = {
+    "-" <e: GetlinePlain> => arena.alloc(Expr::Unop(Unop::Neg, e)),
+    "+" <e: GetlinePlain> => arena.alloc(Expr::Unop(Unop::Pos, e)),
+    "!" <e: GetlinePlain> => arena.alloc(Expr::Unop(Unop::Not, e)),
+    GetlinePlain,
+}
+
+// `getline [var]` as the left operand of `*`, `/` or `%`: as in gawk (where getline is a
+// `simp_exp`), `getline / 2` is `(getline) / 2` and `getline x * 2` is `(getline x) * 2`.
+GetlineMul: &'a Expr<'a, 'a, &'a str> = {
+    <l:GetlineUnary> <o:@L> "*" <r:PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Mult, l, r)), o, prog),
+    <l:GetlineUnary> <o:@L> "/" <r:PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Div, l, r)), o, prog),
+    <l:GetlineUnary> <o:@L> "%" <r:PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Mod, l, r)), o, prog),
+}
+
+// `cmd | getline [var]`.
+GetlineCmd: &'a Expr<'a, 'a, &'a str> = {
+    <from:PrecCat> "|" "getline" <into:PrecFieldRef?> =>
       arena.alloc(Expr::Getline{into, from: Some(from), is_file: false}),
 }
 
-Redirect: (&'a Expr<'a, 'a, &'a str>, FileSpec) = {
-    ">" <Expr> => (<>, FileSpec::Trunc),
-    ">>" <Expr> => (<>, FileSpec::Append),
-    "|" <Expr> => (<>, FileSpec::Cmd),
+// The left operand of `<` and `<=`. `cmd | getline` is not available in unparenthesized print
+// arguments (G == "NoGt"), where `|` is an output pipe.
+CmpLhsNoLt<G>: &'a Expr<'a, 'a, &'a str> = {
+    PrecCat,
+    GetlineFile,
+    GetlineCmd if G == "Gt",
 }
 
-ClosedLoopBody: &'a Stmt<'a, 'a, &'a str> = {
-    SemiSep => arena.alloc(Stmt::Block(arena.new_vec())),
-    ClosedStmt,
+// The left operand of the other comparison operators.
+CmpLhs<G>: &'a Expr<'a, 'a, &'a str> = {
+    CmpLhsNoLt<G>,
+    GetlineUnary,
+}
+
+// The target is a concatenation of non-comparison expressions (gawk's `common_exp`), so that
+// e.g. `print 1 > 2 ? "a" : "b"` is a syntax error rather than a write to the file "a".
+// The location of the target is kept (unless it has its own), for `zawk lint`.
+Redirect: (&'a Expr<'a, 'a, &'a str>, FileSpec) = {
+    ">" <l:@L> <e:PrecCat> => {
+        prog.locs.entry(expr_key(e)).or_insert(l);
+        (e, FileSpec::Trunc)
+    },
+    ">>" <l:@L> <e:PrecCat> => {
+        prog.locs.entry(expr_key(e)).or_insert(l);
+        (e, FileSpec::Append)
+    },
+    "|" <l:@L> <e:PrecCat> => {
+        prog.locs.entry(expr_key(e)).or_insert(l);
+        (e, FileSpec::Cmd)
+    },
 }
 
 BaseStmt: &'a Stmt<'a, 'a, &'a str> = {
    <LeafStmt> Sep => <>,
-   Block,
+   StmtBlock,
+   // The empty statement, e.g. `while (x--) ;` or `{ ; }`.
+   SemiSep => arena.alloc(Stmt::Block(arena.new_vec())),
 }
 
 LeafStmt: &'a Stmt<'a, 'a, &'a str> = {
-    <e: Expr> => arena.alloc(Stmt::Expr(e)),
-    "delete" <i: IndexBase> =>
-        arena.alloc(Stmt::Expr(arena.alloc(Expr::Call(Either::Right(Function::Delete), arena.alloc_slice(&[i.0, i.1]))))),
-    "delete" <b: LeafTerm> =>
-        arena.alloc(Stmt::Expr(arena.alloc(Expr::Call(Either::Right(Function::Clear), arena.alloc_slice(&[b]))))),
+    <l:@L> <s:UnlocatedLeafStmt> => crate::parsing::run_loc(s, l, prog),
+}
+
+UnlocatedLeafStmt: &'a Stmt<'a, 'a, &'a str> = {
+    <l:@L> <e: Expr> <r:@R> =>? crate::parsing::expr_stmt(e, l, r, arena, prog),
+    <l:@L> "delete" <i: IndexBase> =>? crate::parsing::delete(i.0, Some(i.1), l, arena, prog),
+    <l:@L> "delete" <b: LeafTerm> =>? crate::parsing::delete(b, None, l, arena, prog),
     "print" <pa:PrintArgs?> <re:Redirect?> =>
         arena.alloc(Stmt::Print(arena.alloc_slice(pa.unwrap_or_else(Vec::new).as_slice()), re)),
     "print(" "\n"* <pa:(<Args?>)> ")" <re:Redirect?> =>
         arena.alloc(Stmt::Print(arena.alloc_slice(pa.unwrap_or_else(Vec::new).as_slice()), re)),
-    "printf" <spec:PrecAdd> <pa: ("," "\n"* <PrintArgs>)?> <re:Redirect?> =>
-        arena.alloc(Stmt::Printf(spec, arena.alloc_slice(pa.unwrap_or_else(Vec::new).as_slice()), re)),
-    "printf(" "\n"* <spec:(<Expr> "\n"*)> <pa: ("," "\n"* <Args>)?> ")" <re:Redirect?> =>
-        arena.alloc(Stmt::Printf(spec, arena.alloc_slice(pa.unwrap_or_else(Vec::new).as_slice()), re)),
-    "exit" <PrecAdd?> =>
+    // The location of `printf` is kept under its format, for `zawk lint`.
+    <l:@L> "printf" <spec:PrintExpr> <pa: ("," "\n"* <PrintArgs>)?> <re:Redirect?> => {
+        prog.locs.insert(expr_key(spec), l);
+        arena.alloc(Stmt::Printf(spec, arena.alloc_slice(pa.unwrap_or_else(Vec::new).as_slice()), re))
+    },
+    <l:@L> "printf(" "\n"* <spec:(<Expr> "\n"*)> <pa: ("," "\n"* <Args>)?> ")" <re:Redirect?> => {
+        prog.locs.insert(expr_key(spec), l);
+        arena.alloc(Stmt::Printf(spec, arena.alloc_slice(pa.unwrap_or_else(Vec::new).as_slice()), re))
+    },
+    // `exit` without a code has no argument: in END it keeps the code of an earlier `exit`.
+    "exit" <PrecCat?> =>
        arena.alloc(Stmt::Expr(arena.alloc(Expr::Call(Either::Right(Function::Exit),
-                                                     arena.alloc_slice(&[<>.unwrap_or_else(|| arena.alloc(Expr::ILit(0)))]))))),
+                                                     arena.alloc_slice(<>.as_slice()))))),
     "exit(" <Expr?> ")" =>
        arena.alloc(Stmt::Expr(arena.alloc(Expr::Call(Either::Right(Function::Exit),
-                                                     arena.alloc_slice(&[<>.unwrap_or_else(|| arena.alloc(Expr::ILit(0)))]))))),
+                                                     arena.alloc_slice(<>.as_slice()))))),
     "break" => arena.alloc(Stmt::Break),
     "continue" => arena.alloc(Stmt::Continue),
     "next" => arena.alloc(Stmt::Next),
     "nextfile" => arena.alloc(Stmt::NextFile),
     "return" <Expr?> => arena.alloc(Stmt::Return(<>)),
+    "local" <LocalDecls> =>? crate::parsing::local_stmt(<>, arena, prog),
 }
 
+// The declarations of a `local` statement: `local x, y = 1, arr[]`.
+LocalDecls: Vec<crate::parsing::LocalDecl<'a>> = {
+    <LocalDecl> => vec![<>],
+    <v:LocalDecls> "," "\n"* <d:LocalDecl> => { let mut v = v; v.push(d); v },
+}
+
+LocalDecl: crate::parsing::LocalDecl<'a> = {
+    <l:@L> <i:"IDENT"> =>? crate::parsing::declare_local(i, None, false, l, arena, prog),
+    <l:@L> <i:"IDENT"> "[" "]" =>? crate::parsing::declare_local(i, None, true, l, arena, prog),
+    <l:@L> <i:"IDENT"> "=" <e:Expr> =>? crate::parsing::declare_local(i, Some(e), false, l, arena, prog),
+}
+
+// The block of a rule or function, which may be followed by a `;`.
 Block: &'a Stmt<'a,'a,&'a str> = {
-    Lbrace Rbrace SemiSep? => arena.alloc(Stmt::Block(arena.new_vec())),
-    Lbrace <LeafStmt> Rbrace SemiSep? => <>,
-    Lbrace <BlockInner> Rbrace SemiSep? => arena.alloc(Stmt::Block(arena.new_vec_from_slice(&<>[..]))),
+    <StmtBlock> SemiSep? => <>,
+}
+
+// A block statement; a `;` after it is an empty statement.
+StmtBlock: &'a Stmt<'a,'a,&'a str> = {
+    Lbrace Rbrace => arena.alloc(Stmt::Block(arena.new_vec())),
+    Lbrace <LeafStmt> Rbrace => <>,
+    Lbrace <BlockInner> Rbrace => arena.alloc(Stmt::Block(arena.new_vec_from_slice(&<>[..]))),
 }
 
 BlockInner: Vec<&'a Stmt<'a,'a,&'a str>> = {
@@ -200,11 +398,14 @@ BlockInner: Vec<&'a Stmt<'a,'a,&'a str>> = {
 }
 
 PrintArgs: Vec<&'a Expr<'a,'a,&'a str>> = {
-    // To avoid ambiguities with expressions including ">" we jump down the precedence hierarchy
-    // past the comparison operators.
-    <PrecAdd> => vec![<>],
-    <v:(<PrecAdd> "," "\n"*)+> <e:PrecAdd> => { let mut v = v; v.push(e); v },
+    <PrintExpr> => vec![<>],
+    <v:(<PrintExpr> "," "\n"*)+> <e:PrintExpr> => { let mut v = v; v.push(e); v },
 }
+
+// An expression in the argument list of print or printf. To avoid ambiguity with output
+// redirection, an unparenthesized `>` comparison is not allowed (as in POSIX awk and gawk); all
+// other operators are. Parenthesized subexpressions use the full grammar.
+PrintExpr: &'a Expr<'a,'a,&'a str> = PrecAsgn<"NoGt">;
 
 Args: Vec<&'a Expr<'a,'a,&'a str>> = {
     // To avoid ambiguities with expressions including ">" we jump down the precedence hierarchy
@@ -220,24 +421,28 @@ Args: Vec<&'a Expr<'a,'a,&'a str>> = {
     }
 }
 
-Expr: &'a Expr<'a,'a,&'a str> = {
-    Getline,
-    PrecAsgn
-};
+Expr: &'a Expr<'a,'a,&'a str> = PrecAsgn<"Gt">;
 
-PrecAsgn: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecIn> "=" <r: PrecAsgn> => arena.alloc(Expr::Assign(l, r)),
-    <l: PrecIn> "+=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Plus, r)),
-    <l: PrecIn> "-=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Minus, r)),
-    <l: PrecIn> "*=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Mult, r)),
-    <l: PrecIn> "/=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Div, r)),
-    <l: PrecIn> "^=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Pow, r)),
-    <l: PrecIn> "%=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Mod, r)),
-    PrecTern,
+PrecAsgn<G>: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecIn<G>> "=" <r: PrecAsgn<G>> => arena.alloc(Expr::Assign(l, r)),
+    <l: PrecIn<G>> <o:@L> "+=" <r: PrecAsgn<G>> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Plus, r)), o, prog),
+    <l: PrecIn<G>> <o:@L> "-=" <r: PrecAsgn<G>> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Minus, r)), o, prog),
+    <l: PrecIn<G>> <o:@L> "*=" <r: PrecAsgn<G>> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Mult, r)), o, prog),
+    <l: PrecIn<G>> <o:@L> "/=" <r: PrecAsgn<G>> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Div, r)), o, prog),
+    <l: PrecIn<G>> <o:@L> "^=" <r: PrecAsgn<G>> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Pow, r)), o, prog),
+    <l: PrecIn<G>> <o:@L> "%=" <r: PrecAsgn<G>> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Mod, r)), o, prog),
+    // `l ??= r` is `l ?? (l = r)`: `r` is evaluated and assigned only when `l` is false as a
+    // strnum. An array element's subscript is evaluated once (see `Nullish` in cfg.rs).
+    <l: PrecIn<G>> "??=" <r: PrecAsgn<G>> => arena.alloc(Expr::Nullish(l, arena.alloc(Expr::Assign(l, r)))),
+    // `try E else F`: E is a conditional expression, F extends to the end of an assignment, so
+    // `x = try f() else g() + 1` falls back to `g() + 1`. A newline may follow `else`. As the
+    // operand of a concatenation or an operator it needs parentheses: `"a" (try f() else "b")`.
+    "try" <e: PrecTern<G>> Else <f: PrecAsgn<G>> => arena.alloc(Expr::Try(e, f)),
+    PrecTern<G>,
 }
 
 LookupList: &'a Expr<'a, 'a, &'a str> = {
-    <first:PrecMatch> <rest:("," <PrecMatch>)+> => {
+    <first:PrecMatch<"Gt">> <rest:("," "\n"* <PrecMatch<"Gt">>)+> => {
       let mut res = first;
       let subsep = arena.alloc(Expr::Var("SUBSEP"));
       for dim in rest.into_iter() {
@@ -248,58 +453,91 @@ LookupList: &'a Expr<'a, 'a, &'a str> = {
    }
 }
 
-PrecTern: &'a Expr<'a, 'a, &'a str> = {
-   <c: PrecOr> "?" <t: PrecTern> ":" <f: PrecTern> => arena.alloc(Expr::ITE(c, t, f)),
-   PrecOr,
+PrecTern<G>: &'a Expr<'a, 'a, &'a str> = {
+   <c: PrecOr<G>> "?" "\n"* <t: PrecAsgn<G>> ":" "\n"* <f: PrecAsgn<G>> => arena.alloc(Expr::ITE(c, t, f)),
+   PrecOr<G>,
 }
 
-PrecOr: &'a Expr<'a, 'a, &'a str> = {
-    <l: PrecAnd> Or <r: PrecOr> => arena.alloc(Expr::Or(l, r)),
-    PrecAnd,
+PrecOr<G>: &'a Expr<'a, 'a, &'a str> = {
+    <l: PrecAnd<G>> Or <r: PrecOr<G>> => arena.alloc(Expr::Or(l, r)),
+    PrecAnd<G>,
 }
 
-PrecAnd: &'a Expr<'a, 'a, &'a str> = {
-    <l: PrecIn> And <r: PrecAnd> => arena.alloc(Expr::And(l, r)),
-    PrecIn,
+PrecAnd<G>: &'a Expr<'a, 'a, &'a str> = {
+    <l: PrecIn<G>> And <r: PrecAnd<G>> => arena.alloc(Expr::And(l, r)),
+    PrecIn<G>,
 }
 
-PrecIn: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecMatch> "in" <r: PrecMatch> =>
+PrecIn<G>: &'a Expr<'a,'a,&'a str> = {
+    InMatch<G>,
+    PrecMatch<G>,
+}
+
+// The right operand of `in` is an array name, as in POSIX (`non_unary_expr In NAME`). As in gawk,
+// the result of `k in arr` may be the left operand of comparison and match operators:
+// `k in seen == 0` is `(k in seen) == 0` and `1 in a ~ x` is `(1 in a) ~ x`.
+InTerm<G>: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecMatch<G>> "in" <r: Ident> =>
         arena.alloc(Expr::Call(Either::Right(Function::Contains), arena.alloc_slice(&[r, l]))),
-    "(" <l: LookupList> Rparen "in" <r: PrecMatch> =>
+    "(" <l: LookupList> Rparen "in" <r: Ident> =>
         arena.alloc(Expr::Call(Either::Right(Function::Contains), arena.alloc_slice(&[r, l]))),
-    PrecMatch,
+    <l: InMatch<G>> "in" <r: Ident> =>
+        arena.alloc(Expr::Call(Either::Right(Function::Contains), arena.alloc_slice(&[r, l]))),
+    // `k !in arr` is `!(k in arr)`, as in Kotlin.
+    <l: PrecMatch<G>> "!in" <r: Ident> =>
+        arena.alloc(Expr::Unop(Unop::Not, arena.alloc(Expr::Call(Either::Right(Function::Contains), arena.alloc_slice(&[r, l]))))),
+    "(" <l: LookupList> Rparen "!in" <r: Ident> =>
+        arena.alloc(Expr::Unop(Unop::Not, arena.alloc(Expr::Call(Either::Right(Function::Contains), arena.alloc_slice(&[r, l]))))),
+    <l: InMatch<G>> "!in" <r: Ident> =>
+        arena.alloc(Expr::Unop(Unop::Not, arena.alloc(Expr::Call(Either::Right(Function::Contains), arena.alloc_slice(&[r, l]))))),
 }
 
-PrecMatch: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecMatch> "~" <r: PrecCmp> => arena.alloc(Expr::Binop(Binop::IsMatch, l, r)),
-    <l: PrecMatch> "!~" <r: PrecCmp> => arena.alloc(Expr::Unop(
+InCmp<G>: &'a Expr<'a,'a,&'a str> = {
+    <l: InTerm<G>> "<" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::LT, l, r)),
+    <l: InTerm<G>> "<=" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::LTE, l, r)),
+    <l: InTerm<G>> ">" <r: PrecCat> if G == "Gt" => arena.alloc(Expr::Binop(Binop::GT, l, r)),
+    <l: InTerm<G>> ">=" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::GTE, l, r)),
+    <l: InTerm<G>> "==" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::EQ, l, r)),
+    <l: InTerm<G>> "!=" <r: PrecCat> => arena.alloc(Expr::Unop(Unop::Not, arena.alloc(Expr::Binop(Binop::EQ, l, r)))),
+    InTerm<G>,
+}
+
+InMatch<G>: &'a Expr<'a,'a,&'a str> = {
+    <l: InMatch<G>> "~" <r: PrecCmp<G>> => arena.alloc(Expr::Binop(Binop::IsMatch, l, r)),
+    <l: InMatch<G>> "!~" <r: PrecCmp<G>> => arena.alloc(Expr::Unop(
             Unop::Not,
             arena.alloc(Expr::Binop(Binop::IsMatch, l, r)))),
-    PrecCmp,
+    InCmp<G>,
+}
+
+PrecMatch<G>: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecMatch<G>> "~" <r: PrecCmp<G>> => arena.alloc(Expr::Binop(Binop::IsMatch, l, r)),
+    <l: PrecMatch<G>> "!~" <r: PrecCmp<G>> => arena.alloc(Expr::Unop(
+            Unop::Not,
+            arena.alloc(Expr::Binop(Binop::IsMatch, l, r)))),
+    PrecCmp<G>,
 }
 
 // XXX Replicate the first two layers of the precedence hierarchy to skip "in" expressions to avoid
 // ambiguity between beginning of for loop and foreach loop. This is a hack; we should find a way
 // to tell LALRPOP the right thing here.
-ExprNoIn: &'a Expr<'a,'a,&'a str> = {
-    Getline,
-    PrecAsgnNoIn
-};
+ExprNoIn: &'a Expr<'a,'a,&'a str> = PrecAsgnNoIn;
 
 PrecAsgnNoIn: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecTernNoIn> "=" <r: PrecAsgn> => arena.alloc(Expr::Assign(l, r)),
-    <l: PrecTernNoIn> "+=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Plus, r)),
-    <l: PrecTernNoIn> "-=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Minus, r)),
-    <l: PrecTernNoIn> "*=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Mult, r)),
-    <l: PrecTernNoIn> "/=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Div, r)),
-    <l: PrecTernNoIn> "^=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Pow, r)),
-    <l: PrecTernNoIn> "%=" <r: PrecAsgn> => arena.alloc(Expr::AssignOp(l, Binop::Mod, r)),
+    <l: PrecMatch<"Gt">> "=" <r: PrecAsgn<"Gt">> => arena.alloc(Expr::Assign(l, r)),
+    <l: PrecMatch<"Gt">> <o:@L> "+=" <r: PrecAsgn<"Gt">> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Plus, r)), o, prog),
+    <l: PrecMatch<"Gt">> <o:@L> "-=" <r: PrecAsgn<"Gt">> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Minus, r)), o, prog),
+    <l: PrecMatch<"Gt">> <o:@L> "*=" <r: PrecAsgn<"Gt">> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Mult, r)), o, prog),
+    <l: PrecMatch<"Gt">> <o:@L> "/=" <r: PrecAsgn<"Gt">> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Div, r)), o, prog),
+    <l: PrecMatch<"Gt">> <o:@L> "^=" <r: PrecAsgn<"Gt">> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Pow, r)), o, prog),
+    <l: PrecMatch<"Gt">> <o:@L> "%=" <r: PrecAsgn<"Gt">> => crate::parsing::run_loc(arena.alloc(Expr::AssignOp(l, Binop::Mod, r)), o, prog),
+    <l: PrecMatch<"Gt">> "??=" <r: PrecAsgn<"Gt">> => arena.alloc(Expr::Nullish(l, arena.alloc(Expr::Assign(l, r)))),
+    "try" <e: PrecTernNoIn> Else <f: PrecAsgn<"Gt">> => arena.alloc(Expr::Try(e, f)),
     PrecTernNoIn,
 }
 
 PrecTernNoIn: &'a Expr<'a, 'a, &'a str> = {
-   <c: PrecOrNoIn> "?" <t: PrecTernNoIn> ":" <f: PrecTern> => arena.alloc(Expr::ITE(c, t, f)),
+   <c: PrecOrNoIn> "?" "\n"* <t: PrecAsgn<"Gt">> ":" "\n"* <f: PrecAsgn<"Gt">> => arena.alloc(Expr::ITE(c, t, f)),
    PrecOrNoIn,
 }
 
@@ -309,57 +547,89 @@ PrecOrNoIn: &'a Expr<'a, 'a, &'a str> = {
 }
 
 PrecAndNoIn: &'a Expr<'a, 'a, &'a str> = {
-    <l: PrecMatch> And <r: PrecAndNoIn> => arena.alloc(Expr::And(l, r)),
-    PrecMatch,
+    <l: PrecMatch<"Gt">> And <r: PrecAndNoIn> => arena.alloc(Expr::And(l, r)),
+    PrecMatch<"Gt">,
 }
 
 
-PrecCmp: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecAdd> "<" <r: PrecCmp> => arena.alloc(Expr::Binop(Binop::LT, l, r)),
-    <l: PrecAdd> "<=" <r: PrecCmp> => arena.alloc(Expr::Binop(Binop::LTE, l, r)),
-    <l: PrecAdd> ">" <r: PrecCmp> => arena.alloc(Expr::Binop(Binop::GT, l, r)),
-    <l: PrecAdd> ">=" <r: PrecCmp> => arena.alloc(Expr::Binop(Binop::GTE, l, r)),
-    <l: PrecAdd> "==" <r: PrecCmp> => arena.alloc(Expr::Binop(Binop::EQ, l, r)),
-    <l: PrecAdd> "!=" <r: PrecCmp> => arena.alloc(Expr::Unop(Unop::Not, arena.alloc(Expr::Binop(Binop::EQ, l, r)))),
-    PrecAdd
+// Comparison operators are non-associative, as in POSIX awk, gawk and onetrue awk: a chain such
+// as `a < b < c` is a syntax error and needs parentheses.
+PrecCmp<G>: &'a Expr<'a,'a,&'a str> = {
+    <l: CmpLhsNoLt<G>> "<" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::LT, l, r)),
+    <l: CmpLhsNoLt<G>> "<=" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::LTE, l, r)),
+    // Not in unparenthesized print arguments, where `>` is output redirection.
+    <l: CmpLhs<G>> ">" <r: PrecCat> if G == "Gt" => arena.alloc(Expr::Binop(Binop::GT, l, r)),
+    <l: CmpLhs<G>> ">=" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::GTE, l, r)),
+    <l: CmpLhs<G>> "==" <r: PrecCat> => arena.alloc(Expr::Binop(Binop::EQ, l, r)),
+    <l: CmpLhs<G>> "!=" <r: PrecCat> => arena.alloc(Expr::Unop(Unop::Not, arena.alloc(Expr::Binop(Binop::EQ, l, r)))),
+    CmpLhs<G>
 }
 
-PrecAdd: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecAdd> "+" <r:PrecMul>  => arena.alloc(Expr::Binop(Binop::Plus, l, r)),
-    <l: PrecAdd> "-" <r:PrecMul>  => arena.alloc(Expr::Binop(Binop::Minus, l, r)),
-    PrecMul,
+// Concatenation binds looser than the arithmetic operators and tighter than comparisons. Its right
+// operand may not start with a unary `+`/`-` (as in POSIX `non_unary_expr`), so `a -1` is a
+// subtraction, nor with a prefix `++`/`--`, so `x++ y` is a postfix increment (as in gawk).
+PrecCat: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecCat> <r: PrecAdd<"NU">> => arena.alloc(Expr::Binop(Binop::Concat, l, r)),
+    PrecAdd<"U">,
 }
 
-PrecMul: &'a Expr<'a,'a,&'a str> = {
-    <l: PrecMul> "*" <r:PrecPow> => arena.alloc(Expr::Binop(Binop::Mult, l, r)),
-    <l: PrecMul> "/" <r:PrecPow> => arena.alloc(Expr::Binop(Binop::Div, l, r)),
-    <l: PrecMul> "%" <r:PrecPow> => arena.alloc(Expr::Binop(Binop::Mod, l, r)),
-    PrecPow,
+// The `U` parameter is "U" when the expression may start with a unary sign or a prefix
+// increment, and "NU" when it may not.
+PrecAdd<U>: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecAdd<U>> <o:@L> "+" <r:PrecMul<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Plus, l, r)), o, prog),
+    <l: PrecAdd<U>> <o:@L> "-" <r:PrecMul<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Minus, l, r)), o, prog),
+    // `getline + 1` is `(getline) + 1`, as in gawk.
+    <l: GetlineUnary> <o:@L> "+" <r:PrecMul<"U">> if U == "U" => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Plus, l, r)), o, prog),
+    <l: GetlineUnary> <o:@L> "-" <r:PrecMul<"U">> if U == "U" => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Minus, l, r)), o, prog),
+    PrecMul<U>,
 }
 
-PrecPow: &'a Expr<'a, 'a, &'a str> = {
-    <l: PrecUnop> "^" <r: PrecPow> => arena.alloc(Expr::Binop(Binop::Pow, l, r)),
-    PrecUnop
+PrecMul<U>: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecMul<U>> <o:@L> "*" <r:PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Mult, l, r)), o, prog),
+    <l: PrecMul<U>> <o:@L> "/" <r:PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Div, l, r)), o, prog),
+    <l: PrecMul<U>> <o:@L> "%" <r:PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Mod, l, r)), o, prog),
+    GetlineMul if U == "U",
+    PrecUnop<U>,
 }
 
-PrecUnop: &'a Expr<'a,'a,&'a str> = {
-    "-" <e: PrecInc> => arena.alloc(Expr::Unop(Unop::Neg, e)),
-    "+" <e: PrecInc> => arena.alloc(Expr::Unop(Unop::Pos, e)),
-    "!" <e: PrecInc> => arena.alloc(Expr::Unop(Unop::Not, e)),
-    PrecInc
+// Unary operators bind looser than `^`: `-2 ^ 2` is `-(2 ^ 2)`.
+PrecUnop<U>: &'a Expr<'a,'a,&'a str> = {
+    "-" <e: PrecUnop<"U">> if U == "U" => arena.alloc(Expr::Unop(Unop::Neg, e)),
+    "+" <e: PrecUnop<"U">> if U == "U" => arena.alloc(Expr::Unop(Unop::Pos, e)),
+    "!" <e: PrecUnop<"U">> => arena.alloc(Expr::Unop(Unop::Not, e)),
+    PrecPow<U>,
 }
 
-PrecInc: &'a Expr<'a,'a,&'a str> = {
-    <e:CatBaseTerm>"++" => arena.alloc(Expr::Inc { is_inc: true, is_post: true, x: e }),
-    <e:CatBaseTerm>"--"=> arena.alloc(Expr::Inc { is_inc: false, is_post: true, x: e }),
-    "++" <e:CatBaseTerm> => arena.alloc(Expr::Inc { is_inc: true, is_post: false, x: e }),
-    "--" <e:CatBaseTerm> => arena.alloc(Expr::Inc { is_inc: false, is_post: false, x: e }),
-    CatBaseTerm,
+// `^` is right associative, and its right operand may have a sign: `2 ^ -1`.
+PrecPow<U>: &'a Expr<'a, 'a, &'a str> = {
+    <l: PrecInc<U>> <o:@L> "^" <r: PrecUnop<"U">> => crate::parsing::run_loc(arena.alloc(Expr::Binop(Binop::Pow, l, r)), o, prog),
+    PrecInc<U>,
 }
 
-CatBaseTerm: &'a Expr<'a,'a, &'a str> = {
-    <l: CatBaseTerm> <r: PrecFieldRef> => arena.alloc(Expr::Binop(Binop::Concat, l, r)),
-    PrecFieldRef
+PrecInc<U>: &'a Expr<'a,'a,&'a str> = {
+    <l: PrecInc<U>> "??" <r: NullishRhs> => arena.alloc(Expr::Nullish(l, r)),
+    IncTerm<U>,
+}
+
+// `l ?? r` is `r` when `l` is uninitialized, empty or zero (including strings like "0.0"), and `l`
+// otherwise; `l` is evaluated once. It binds tighter than any other operator except `++`/`--`:
+// `"Hello " name ?? "Guest"` is `"Hello " (name ?? "Guest")`, `-u ?? 5` is `-(u ?? 5)` and
+// `i++ ?? 1` is `(i++) ?? 1`. It is left associative. The right operand is a term, optionally
+// with `++`/`--` or preceded by unary `-`, `+` or `!` (`u ?? -1`, `u ?? x++`); a following `^`
+// applies to the whole `??`, so `u ?? 2 ^ 2` is `(u ?? 2) ^ 2`.
+NullishRhs: &'a Expr<'a,'a,&'a str> = {
+    "-" <e: NullishRhs> => arena.alloc(Expr::Unop(Unop::Neg, e)),
+    "+" <e: NullishRhs> => arena.alloc(Expr::Unop(Unop::Pos, e)),
+    "!" <e: NullishRhs> => arena.alloc(Expr::Unop(Unop::Not, e)),
+    IncTerm<"U">,
+}
+
+IncTerm<U>: &'a Expr<'a,'a,&'a str> = {
+    <e:PrecFieldRef> "++" => arena.alloc(Expr::Inc { is_inc: true, is_post: true, x: e }),
+    <e:PrecFieldRef> "--" => arena.alloc(Expr::Inc { is_inc: false, is_post: true, x: e }),
+    "++" <e:PrecFieldRef> if U == "U" => arena.alloc(Expr::Inc { is_inc: true, is_post: false, x: e }),
+    "--" <e:PrecFieldRef> if U == "U" => arena.alloc(Expr::Inc { is_inc: false, is_post: false, x: e }),
+    PrecFieldRef,
 }
 
 PrecFieldRef: &'a Expr<'a,'a,&'a str> = {
@@ -368,19 +638,46 @@ PrecFieldRef: &'a Expr<'a,'a,&'a str> = {
 }
 
 Col: &'a Expr<'a,'a,&'a str> = {
-    "$" <e:BaseTerm> => arena.alloc(Expr::Unop(Unop::Column, e)),
+    <l:@L> "$" <e:BaseTerm> => {
+        let c: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::Unop(Unop::Column, e));
+        prog.locs.insert(expr_key(c), l);
+        c
+    },
 }
 
 Ident: &'a Expr<'a,'a,&'a str> = {
-  "IDENT" => arena.alloc(Expr::Var(arena.alloc_str(<>))),
+  // `length` without parentheses is `length($0)`; it is a builtin, not a variable.
+  <l:@L> <i:"IDENT"> => {
+      if i == "length" {
+          let e: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::Call(Either::Right(Function::Length), &[]));
+          prog.locs.insert(expr_key(e), l);
+          e
+      } else {
+          crate::parsing::var(arena.alloc_str(i), l, arena, prog)
+      }
+  },
 }
 
 StrLit: &'a Expr<'a,'a,&'a str> = {
-  "STRLIT" => arena.alloc(Expr::StrLit(lexer::parse_string_literal(<>, &arena, buf))),
+  <l:@L> <s:"STRLIT"> => {
+      let e: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::StrLit(lexer::parse_string_literal(s, &arena, buf)));
+      prog.locs.insert(expr_key(e), l);
+      e
+  },
+  <l:@L> <s:"FSTRLIT"> =>? crate::parsing::parse_fstring_literal(s, l, arena, buf, prog),
+  <l:@L> <s:"RAWSTRLIT"> => {
+      let e: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::StrLit(arena.alloc_bytes(s.as_bytes())));
+      prog.locs.insert(expr_key(e), l);
+      e
+  },
 }
 
 Index: &'a Expr<'a,'a,&'a str> = {
-    <i:IndexBase> => arena.alloc(Expr::Index(i.0, i.1)),
+    <l:@L> <i:IndexBase> => {
+        let e: &'a Expr<'a,'a,&'a str> = arena.alloc(Expr::Index(i.0, i.1));
+        prog.locs.insert(expr_key(e), l);
+        e
+    },
 }
 
 IndexBase: (&'a Expr<'a,'a,&'a str>, &'a Expr<'a,'a,&'a str>) = {
@@ -397,13 +694,24 @@ BaseTerm: &'a Expr<'a,'a, &'a str> = {
 LeafTerm: &'a Expr<'a,'a, &'a str> = {
   Ident,
   StrLit,
-  "INT" => arena.alloc(Expr::ILit(strtoi(<>.as_bytes()))),
-  "HEX" => arena.alloc(Expr::ILit(hextoi(<>.as_bytes()))),
-  "FLOAT" => arena.alloc(Expr::FLit(strtod(<>.as_bytes()))),
+  // Integer literals that are not exact as doubles (beyond 2^53) become floating-point literals.
+  "INT" => arena.alloc(exact_int_literal(parse_int_literal(lexer::strip_digit_separators(<>).as_bytes())).map_or_else(Expr::FLit, Expr::ILit)),
+  "HEX" => arena.alloc(exact_int_literal(parse_radix_literal(lexer::strip_digit_separators(<>).as_bytes())).map_or_else(Expr::FLit, Expr::ILit)),
+  "FLOAT" => arena.alloc(Expr::FLit(strtod(lexer::strip_digit_separators(<>).as_bytes()))),
   "PATLIT" => arena.alloc(Expr::PatLit(lexer::parse_regex_literal(<>, &arena, buf))),
+  MatchExpr,
   // TODO: not Rparen for these next two?
-  <i:CallStart> <args:Args?> ")" =>
-        arena.alloc(Expr::Call(Either::Left(i), arena.alloc_slice(args.unwrap_or_else(Vec::new).as_slice()))),
+  <l:@L> <i:CallStart> <args:Args?> ")" => {
+        let mut args = args.unwrap_or_else(Vec::new);
+        // match(s, re, arr) writes `arr[n, "start"]`: pass SUBSEP along, as `a[i, j]` reads it.
+        if i == "match" && args.len() >= 3 {
+            args.push(arena.alloc(Expr::Var("SUBSEP")));
+        }
+        let e: &'a Expr<'a,'a,&'a str> =
+            arena.alloc(Expr::Call(Either::Left(i), arena.alloc_slice(args.as_slice())));
+        prog.locs.insert(expr_key(e), l);
+        e
+  },
 }
 
 And: () = { "&&" "\n"* }
@@ -429,6 +737,8 @@ extern {
       "FLOAT" => Tok::FLit(<&'a str>),
       "IDENT" => Tok::Ident(<&'a str>),
       "STRLIT" => Tok::StrLit(<&'a str>),
+      "FSTRLIT" => Tok::FStrLit(<&'a str>),
+      "RAWSTRLIT" => Tok::RawStrLit(<&'a str>),
       "PATLIT" => Tok::PatLit(<&'a str>),
       "CALLSTART" => Tok::CallStart(<&'a str>),
       "FUNDEC" => Tok::FunDec(<&'a str>),
@@ -452,6 +762,9 @@ extern {
       "exit(" => Tok::ExitLP,
       "while" =>  Tok::While,
       "do" =>  Tok::Do,
+      "switch" => Tok::Switch,
+      "case" => Tok::Case,
+      "default" => Tok::Default,
       "{" =>  Tok::LBrace,
       "}" =>  Tok::RBrace,
       "[" =>  Tok::LBrack,
@@ -492,9 +805,18 @@ extern {
       "||" => Tok::OR,
       "&&" => Tok::AND,
       "?" => Tok::QUESTION,
+      "??" => Tok::Nullish,
+      "??=" => Tok::NullishAssign,
       ":" => Tok::COLON,
       "delete" => Tok::Delete,
       "in" => Tok::In,
+      "!in" => Tok::NotIn,
+      ".." => Tok::DotDot,
+      "..=" => Tok::DotDotEq,
       "return" => Tok::Return,
+      "local" => Tok::Local,
+      "try" => Tok::Try,
+      "match" => Tok::MatchKw,
+      "=>" => Tok::FatArrow,
   }
 }

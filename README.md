@@ -21,3 +21,7 @@ References
 - [GoAWK](https://github.com/benhoyt/goawk)
 - [The One True Awk](https://github.com/onetrueawk/awk)
 - [Rawk (another Awk implementation in Rust](https://github.com/stefanalfbo/rawk)
+
+# References
+
+* AWK Command in Linux/Unix: Syntax, Examples, and Usage - https://www.digitalocean.com/community/tutorials/awk-command-linux-unix

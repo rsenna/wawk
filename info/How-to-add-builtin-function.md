@@ -1,5 +1,27 @@
 # how to add a builtin function
 
+### Conventions
+
+Naming:
+
+* Use `snake_case`, and one name per function: do not add synonyms (`send_email` and `smtp_send` are only kept as
+  deprecated aliases of `send_mail`). Put an optional argument at the end instead of adding a variant,
+  e.g. `send_mail(from, to, subject, body[, smtp_url])`.
+* The `_` prefix is only for functions computing a value from the values of an array: `_sum`, `_mean`, `_median`,
+  `_top`, `_join` ... Other functions taking or filling arrays keep plain names: gawk functions (`asort`, `split`,
+  `length`), generators (`seq`, `parse_array`) and transforms (`uniq`).
+* Group related functions by a prefix: `kv_*`, `json_*`, `sqlite_*`, `jev_*`.
+
+Errors:
+
+* A failure returns the zero value of the return type: `""` for a string, `0` for a number, an empty array for a map,
+  and nothing for `void`; the script keeps running.
+* Report the reason with `crate::runtime::stdlib_warning(function_name, message)`, which prints
+  `zawk: warning: function_name: message` to stderr once per distinct message. Do not use `eprintln!` or `panic!`.
+* Exceptions only come from awk/gawk compatibility: `close()`, `getline` and `mktime()` return `-1`, `system()` returns
+  the exit status. A status inside a returned value is part of the value, e.g. `http_get(url)["status"]` is `0` on a
+  network error.
+
 ### Declare function
 
 * Declare function name in `pub enum Function ` of [src/builtins.rs](../src/builtins.rs)
@@ -8,6 +30,10 @@
 * Add function name in `fn type_sig(`(函数类型签名) of [src/builtins.rs](../src/builtins.rs)
 * Add function name in `fn step(`(函数返回值类型) of [src/builtins.rs](../src/builtins.rs)
 * Dynamic parameters in `fn call<'c>(` of [src/cfg.rs](../src/cfg.rs)
+* Add the reference doc entry (category, signature, summary, example) in
+  [src/function_docs.rs](../src/function_docs.rs): it is used by `zawk functions [--json]` and `zawk llm`, and its
+  optional parameters (`[, p: type]`) define the accepted number of arguments. The tests of `function_docs.rs` fail if a
+  builtin has no entry, or if [info/stdlib.md](stdlib.md) does not mention the function, so document it there too.
 
 ### Bind function with AWK compiler
 
@@ -41,7 +67,10 @@ pub(crate) unsafe extern "C" fn uuid(runtime: *mut c_void) -> U128 {
         let expr = self.to_string();
         return match fend_core::evaluate(&expr, &mut context) {
             Ok(result) => {Str::from(result.get_main_result().to_string())}
-            Err(error) => {Str::from(format!("FendError:{}",error))}
+            Err(error) => {
+                crate::runtime::stdlib_warning("fend", format!("{:?}: {}", expr, error));
+                Str::default()
+            }
         }
     }
 ```
@@ -79,9 +108,12 @@ please refer `ENVIRON` as example.
 
 ### File format support
 
-* text
-* csv
-* Apache Parquet - use dr to convert Parquet to CSV
+Input (`-i`): text, csv, tsv, json, jsonl, parquet, avro, markdown, xlsx; database tables/queries
+(`sqlite://`, `mysql://`, `postgresql://`) and message streams (`nats://`, `kafka://`) as input files.
+Readers live in [src/runtime/splitter](../src/runtime/splitter).
+
+Output (`-o`): csv, tsv, jsonl, markdown, table, parquet, avro, xlsx
+(see `parquet_writer.rs`, `avro_writer.rs`, `xlsx_writer.rs` in [src/runtime](../src/runtime)).
 
 ### References
 
@@ -91,4 +123,4 @@ please refer `ENVIRON` as example.
 
 # Tools
 
-* Apache Parquet Read: please use [dr](https://crates.io/crates/dr) to convert parquet to CSV file.
+* Apache Parquet: read natively with `zawk -i parquet`, and inspect with `zawk inspect file.parquet`.
